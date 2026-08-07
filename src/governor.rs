@@ -339,7 +339,6 @@ impl Governor {
                 "temperature throttling must be between 1 and 110 Celsius, or 0 to ignore".into(),
             );
         }
-        // Determine the effective throttling temperature for validation
         let effective_throttling = if throttling != 0 {
             Some(throttling)
         } else {
@@ -351,8 +350,6 @@ impl Governor {
                 "temperature recovery must be lower than throttling, or 0 to ignore".into(),
             );
         }
-
-        // Only modify after all validations pass
 
         if throttling != 0 {
             self.params.temperature.throttling_temp = effective_throttling;
