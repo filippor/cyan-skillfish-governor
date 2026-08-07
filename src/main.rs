@@ -6,6 +6,7 @@ mod governor;
 mod gpu;
 mod gpu_frequency_fix;
 mod gpu_usage_fix;
+mod memory_fabric_profile;
 use app_error::{AppError, Result, combine_results, with_cleanup_error};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
@@ -16,6 +17,7 @@ use gpu::{Gpu, SMU_BDF};
 use gpu_frequency_fix::GpuFrequencyFix;
 use gpu_usage_fix::GpuUsageFix;
 use log::{error, info};
+use memory_fabric_profile::MemoryFabricProfile;
 use signal_hook::consts::signal::*;
 use signal_hook::iterator::Signals;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -46,6 +48,13 @@ fn main() -> Result<()> {
     install_signal_handler(shutdown_tx)?;
 
     let config = load_config(args.config_path.as_deref())?;
+    if config.memory_fabric_profile.is_some()
+        && !matches!(config.gpu.set_method, config::GpuSetMethod::Smu)
+    {
+        return Err(AppError::from(
+            "memory-fabric-profile requires gpu.set-method = \"smu\"",
+        ));
+    }
 
     let gpu = Gpu::new(
         config.safe_points.clone(),
@@ -55,6 +64,9 @@ fn main() -> Result<()> {
         config.timing.sampling_interval,
     )?;
     let params: GovernorParams = config.to_governor_params(&gpu);
+    let mut memory_fabric_profile = config.memory_fabric_profile.map(|profile| {
+        MemoryFabricProfile::new(profile.lower_utilization, profile.upper_utilization)
+    });
 
     let gpu_usage_fix = if config.gpu_usage.fix_metrics {
         info!("GPU usage metrics fix enabled");
@@ -158,7 +170,15 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
             let mut governor = governor
                 .lock()
                 .map_err(|_| AppError::from("governor lock poisoned"))?;
-            governor.run_iteration()?;
+            let gpu_activity = governor.run_iteration()?;
+
+            if let Some(memory_fabric_profile) = memory_fabric_profile.as_mut()
+                && let Some(perf_profile) = memory_fabric_profile.sample(f64::from(gpu_activity))?
+            {
+                governor.set_memory_fabric_profile(perf_profile)?;
+                info!("Memory fabric performance profile changed to {perf_profile}");
+            }
+
             governor.target_cycle_interval()
         };
         let elapsed = loop_start.elapsed();
@@ -171,6 +191,15 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+    if let Some(perf_profile) = memory_fabric_profile
+        .as_mut()
+        .and_then(MemoryFabricProfile::reset)
+    {
+        governor
+            .lock()
+            .expect("governor lock poisoned")
+            .set_memory_fabric_profile(perf_profile)?;
     }
 }
 
