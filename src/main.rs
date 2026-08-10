@@ -62,7 +62,6 @@ fn main() -> Result<()> {
         config.gpu_usage.method,
         config.gpu_usage.temp_read,
         config.timing.sampling_interval,
-        config.memory_fabric_profile.is_some(),
     )?;
     let params: GovernorParams = config.to_governor_params(&gpu);
     let mut memory_fabric_profile = config.memory_fabric_profile.map(|profile| {
@@ -75,8 +74,8 @@ fn main() -> Result<()> {
                     capacity.core_bandwidth_scale_gib,
                 )
             }),
-        )
-    });
+        ).ok()
+    }).unwrap_or(None);
 
     let gpu_usage_fix = if config.gpu_usage.fix_metrics {
         info!("GPU usage metrics fix enabled");
@@ -203,11 +202,11 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
         }
     }
     let mut governor = governor.lock().expect("governor lock poisoned");
-    if let Some(perf_profile) = memory_fabric_profile
+    if let Some(memory_fabric_profile) = memory_fabric_profile
         .as_mut()
-        .and_then(MemoryFabricProfile::reset)
+        
     {
-        governor.set_memory_fabric_profile(perf_profile)?;
+        memory_fabric_profile.reset()?;
     }
     governor.shutdown()?;
 }
