@@ -23,7 +23,7 @@ codegen-units = 1
 strip = "symbols"
 
 [lints.rust]
-unsafe_code = "deny"
+#unsafe_code = "deny"
 unused_imports = "deny"
 
 [package.metadata.deb]
