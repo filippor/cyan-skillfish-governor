@@ -16,8 +16,7 @@ use governor::Governor;
 use gpu::{Gpu, SMU_BDF};
 use gpu_frequency_fix::GpuFrequencyFix;
 use gpu_usage_fix::GpuUsageFix;
-use log::{error, info};
-use log::warn;
+use log::{error, info, warn};
 use memory_fabric_profile::MemoryFabricProfile;
 use signal_hook::consts::signal::*;
 use signal_hook::iterator::Signals;
@@ -62,6 +61,7 @@ fn main() -> Result<()> {
         config.gpu_usage.method,
         config.gpu_usage.temp_read,
         config.timing.sampling_interval,
+        config.memory_fabric_profile.is_some(),
     )?;
     let params: GovernorParams = config.to_governor_params(&gpu);
     
@@ -121,7 +121,7 @@ fn main() -> Result<()> {
         None
     };
 
-    let result = run_control_loop(&governor, &shutdown_rx);
+    let result = run_control_loop(&governor, &shutdown_rx, &mut memory_fabric_profile);
 
     // Also on the error path: with set-method = "smu", shutdown() is what sends
     // UnforceGfxFreq/UnforceGfxVid, and a governor that exits on an error would
@@ -131,6 +131,12 @@ fn main() -> Result<()> {
     // When the loop succeeded, any shutdown failure is returned so main exits
     // non-zero instead of reporting a clean exit.
     info!("Shutting down gracefully...");
+    if let Some(memory_fabric_profile) = memory_fabric_profile.as_mut() {
+        if let Err(reset_err) = memory_fabric_profile.reset() {
+            error!("failed to reset memory fabric profile: {reset_err}");
+        }
+    }
+
     let shutdown = shutdown_service(dbus_service.as_mut(), &governor);
     combine_run_and_shutdown(result, shutdown)
 }
@@ -170,7 +176,11 @@ fn combine_run_and_shutdown(result: Result<()>, shutdown: Result<()>) -> Result<
 
 /// The control loop, until a signal or the first error. Separate from main so
 /// the shutdown runs whichever way it ends.
-fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>) -> Result<()> {
+fn run_control_loop(
+    governor: &Arc<Mutex<Governor>>,
+    shutdown_rx: &Receiver<()>,
+    memory_fabric_profile: &mut Option<MemoryFabricProfile>,
+) -> Result<()> {
     loop {
         let loop_start = Instant::now();
 
@@ -184,11 +194,8 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
                 .map_err(|_| AppError::from("governor lock poisoned"))?;
             let gpu_load = governor.run_iteration()?;
 
-            if let Some(memory_fabric_profile) = memory_fabric_profile.as_mut()
-                && let Some(perf_profile) = memory_fabric_profile.sample(gpu_load)?
-            {
-                governor.set_memory_fabric_profile(perf_profile)?;
-                info!("Memory fabric performance profile changed to {perf_profile}");
+            if let Some(memory_fabric_profile) = memory_fabric_profile.as_mut() {
+                memory_fabric_profile.update_profile(gpu_load)?;
             }
 
             governor.target_cycle_interval()
@@ -204,14 +211,6 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
             }
         }
     }
-    let mut governor = governor.lock().expect("governor lock poisoned");
-    if let Some(memory_fabric_profile) = memory_fabric_profile
-        .as_mut()
-        
-    {
-        memory_fabric_profile.reset()?;
-    }
-    governor.shutdown()?;
 }
 
 fn init_logger(verbose: Verbosity<InfoLevel>) {

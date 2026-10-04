@@ -81,7 +81,7 @@ impl Gpu {
         gpu_usage_method: GpuUsageMethod,
         gpu_temp_read: GpuTempRead,
         sampling_interval: Duration,
-        enable_memory_fabric: bool,
+        _enable_memory_fabric: bool,
     ) -> Result<Gpu> {
         let location = BUS_INFO {
             domain: 0,

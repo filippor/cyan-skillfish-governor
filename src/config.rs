@@ -136,6 +136,7 @@ pub struct MemoryFabricProfileCapacityConfig {
     pub core_bandwidth_scale_gib: f64,
 }
 
+#[derive(Clone)]
 pub struct GovernorParams {
     pub burst_freq_step: u32,
     pub freq_step: u32,
