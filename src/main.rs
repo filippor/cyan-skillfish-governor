@@ -114,15 +114,13 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
             return Ok(());
         }
 
-        governor
-            .lock()
-            .map_err(|_| AppError::from("governor lock poisoned"))?
-            .run_iteration()?;
-
-        let target_cycle_interval = governor
-            .lock()
-            .map_err(|_| AppError::from("governor lock poisoned"))?
-            .target_cycle_interval();
+        let target_cycle_interval = {
+            let mut governor = governor
+                .lock()
+                .map_err(|_| AppError::from("governor lock poisoned"))?;
+            governor.run_iteration()?;
+            governor.target_cycle_interval()
+        };
         let elapsed = loop_start.elapsed();
         if elapsed < target_cycle_interval {
             std::thread::sleep(target_cycle_interval - elapsed);
