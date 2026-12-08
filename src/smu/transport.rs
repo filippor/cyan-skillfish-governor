@@ -36,50 +36,50 @@ impl Bc250PciTransport {
         self.file = None;
     }
 
-    pub fn read_config32(&self, offset: u64) -> Result<u32> {
+    fn with_locked_config<T>(&self, f: impl FnOnce(&File) -> Result<T>) -> Result<T> {
         let file = self.file.as_ref().ok_or(SmuError::TransportNotOpened)?;
 
         if self.use_flock {
             let cloned = file.try_clone()?;
             let locked = Flock::lock(cloned, FlockArg::LockExclusive)
                 .map_err(|(_, e)| std::io::Error::from_raw_os_error(e as i32))?;
-
-            let mut buf = [0u8; 4];
-            locked.deref().read_exact_at(&mut buf, offset)?;
-            Ok(u32::from_le_bytes(buf))
+            f(locked.deref())
         } else {
+            f(file)
+        }
+    }
+
+    pub fn read_config32(&self, offset: u64) -> Result<u32> {
+        self.with_locked_config(|file| {
             let mut buf = [0u8; 4];
             file.read_exact_at(&mut buf, offset)?;
             Ok(u32::from_le_bytes(buf))
-        }
+        })
     }
 
     pub fn write_config32(&self, offset: u64, value: u32) -> Result<()> {
-        let file = self.file.as_ref().ok_or(SmuError::TransportNotOpened)?;
-
-        if self.use_flock {
-            let cloned = file.try_clone()?;
-            let locked = Flock::lock(cloned, FlockArg::LockExclusive)
-                .map_err(|(_, e)| std::io::Error::from_raw_os_error(e as i32))?;
-
-            let buf = value.to_le_bytes();
-            locked.deref().write_all_at(&buf, offset)?;
-            Ok(())
-        } else {
+        self.with_locked_config(|file| {
             let buf = value.to_le_bytes();
             file.write_all_at(&buf, offset)?;
             Ok(())
-        }
+        })
     }
 
     pub fn read_smu_reg(&self, reg: u32) -> Result<u32> {
-        self.write_config32(0xB8, reg)?;
-        self.read_config32(0xBC)
+        self.with_locked_config(|file| {
+            let mut buf = [0u8; 4];
+            file.write_all_at(&reg.to_le_bytes(), 0xB8)?;
+            file.read_exact_at(&mut buf, 0xBC)?;
+            Ok(u32::from_le_bytes(buf))
+        })
     }
 
     pub fn write_smu_reg(&self, reg: u32, value: u32) -> Result<()> {
-        self.write_config32(0xB8, reg)?;
-        self.write_config32(0xBC, value)
+        self.with_locked_config(|file| {
+            file.write_all_at(&reg.to_le_bytes(), 0xB8)?;
+            file.write_all_at(&value.to_le_bytes(), 0xBC)?;
+            Ok(())
+        })
     }
 }
 

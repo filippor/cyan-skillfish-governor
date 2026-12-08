@@ -325,7 +325,7 @@ const GRBM_STATUS_REG: u32 = 0x2004;
 const GPU_ACTIVE_BIT: u8 = 31;
 impl UsageStrategy for BusyFlagUsageStrategy {
     fn poll_and_get_load(&mut self) -> Result<(f32, u32)> {
-        for _ in 0..65 {
+        for i in 0..64 {
             let res = self
                 .dev_handle
                 .read_mm_registers(GRBM_STATUS_REG)
@@ -344,7 +344,9 @@ impl UsageStrategy for BusyFlagUsageStrategy {
             if gpu_busy {
                 self.samples |= 1;
             }
-            std::thread::sleep(self.sampling_interval);
+            if i < 63 {
+                std::thread::sleep(self.sampling_interval);
+            }
         }
 
         let average_load = (self.samples.count_ones() as f32) / 64.0;

@@ -31,7 +31,7 @@ fn get_total_gfx_time_from_fdinfo(render_node_path: &Path) -> u64 {
 
         // Collect fd numbers whose symlink points exactly to our render node.
         let fd_dir = proc_entry.path().join("fd");
-        let gpu_fds: HashSet<u64> = fs::read_dir(&fd_dir)
+        let gpu_fds: Vec<u64> = fs::read_dir(&fd_dir)
             .map(|rd| {
                 rd.flatten()
                     .filter_map(|e| {
