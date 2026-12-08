@@ -38,6 +38,15 @@ struct TestModeIface {
     state: Arc<Mutex<Governor>>,
 }
 
+/// Lock the governor state for a read-only property, mapping a poisoned lock
+/// to a D-Bus error instead of panicking.
+fn state_for<R>(state: &Arc<Mutex<Governor>>, f: impl FnOnce(&Governor) -> R) -> fdo::Result<R> {
+    let state = state
+        .lock()
+        .map_err(|_| fdo::Error::Failed("state lock poisoned".into()))?;
+    Ok(f(&state))
+}
+
 #[zbus::interface(name = "com.cyanskillfish.Governor.PerformanceMode")]
 impl PerformanceModeIface {
     fn set_fixed_frequency(&self, frequency: u32) -> fdo::Result<()> {
@@ -116,11 +125,8 @@ impl PerformanceModeIface {
     }
 
     #[zbus(property)]
-    fn load_target_min(&self) -> f64 {
-        self.state
-            .lock()
-            .map(|state| state.load_target().0)
-            .unwrap_or(0.0)
+    fn load_target_min(&self) -> fdo::Result<f64> {
+        state_for(&self.state, |state| state.load_target().0)
     }
 
     #[zbus(property)]
@@ -134,11 +140,8 @@ impl PerformanceModeIface {
     }
 
     #[zbus(property)]
-    fn load_target_max(&self) -> f64 {
-        self.state
-            .lock()
-            .map(|state| state.load_target().1)
-            .unwrap_or(1.0)
+    fn load_target_max(&self) -> fdo::Result<f64> {
+        state_for(&self.state, |state| state.load_target().1)
     }
 
     #[zbus(property)]
@@ -153,11 +156,10 @@ impl PerformanceModeIface {
     }
 
     #[zbus(property)]
-    fn temperature_throttling(&self) -> u32 {
-        self.state
-            .lock()
-            .map(|state| state.temperature_thresholds().0.unwrap_or(0))
-            .unwrap_or(0)
+    fn temperature_throttling(&self) -> fdo::Result<u32> {
+        state_for(&self.state, |state| {
+            state.temperature_thresholds().0.unwrap_or(0)
+        })
     }
 
     #[zbus(property)]
@@ -171,19 +173,15 @@ impl PerformanceModeIface {
     }
 
     #[zbus(property)]
-    fn temperature_recovery(&self) -> u32 {
-        self.state
-            .lock()
-            .map(|state| state.temperature_thresholds().1.unwrap_or(0))
-            .unwrap_or(0)
+    fn temperature_recovery(&self) -> fdo::Result<u32> {
+        state_for(&self.state, |state| {
+            state.temperature_thresholds().1.unwrap_or(0)
+        })
     }
 
     #[zbus(property)]
-    fn enabled(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.performance_mode_enabled())
-            .unwrap_or(false)
+    fn enabled(&self) -> fdo::Result<bool> {
+        state_for(&self.state, |state| state.performance_mode_enabled())
     }
 
     #[zbus(property)]
@@ -212,32 +210,32 @@ impl TestModeIface {
 #[zbus::interface(name = "com.cyanskillfish.Governor.Range")]
 impl CurrentRangeIface {
     #[zbus(property)]
-    fn min(&self) -> u32 {
-        self.with_state(|state| state.current_range().0)
+    fn min(&self) -> fdo::Result<u32> {
+        state_for(&self.state, |state| state.current_range().0)
     }
 
     #[zbus(property)]
     fn set_min(&self, value: u32) -> zbus::Result<()> {
-        let current_max = self.with_state(|state| state.current_range().1);
         let mut gov = self.state.lock().map_err(|_| {
             zbus::Error::FDO(Box::new(fdo::Error::Failed("state lock poisoned".into())))
         })?;
+        let current_max = gov.current_range().1;
         gov.apply_range_command(value, current_max)
             .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs(err.to_string()))))?;
         Ok(())
     }
 
     #[zbus(property)]
-    fn max(&self) -> u32 {
-        self.with_state(|state| state.current_range().1)
+    fn max(&self) -> fdo::Result<u32> {
+        state_for(&self.state, |state| state.current_range().1)
     }
 
     #[zbus(property)]
     fn set_max(&self, value: u32) -> zbus::Result<()> {
-        let current_min = self.with_state(|state| state.current_range().0);
         let mut gov = self.state.lock().map_err(|_| {
             zbus::Error::FDO(Box::new(fdo::Error::Failed("state lock poisoned".into())))
         })?;
+        let current_min = gov.current_range().0;
         gov.apply_range_command(current_min, value)
             .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs(err.to_string()))))?;
         Ok(())
@@ -247,33 +245,19 @@ impl CurrentRangeIface {
 #[zbus::interface(name = "com.cyanskillfish.Governor.Range")]
 impl ReadOnlyRangeIface {
     #[zbus(property)]
-    fn min(&self) -> u32 {
-        self.with_state(|state| match self.kind {
+    fn min(&self) -> fdo::Result<u32> {
+        state_for(&self.state, |state| match self.kind {
             RangeKind::Allowed => state.allowed_range().0,
             RangeKind::Initial => *state.startup_initial_range().start(),
         })
     }
 
     #[zbus(property)]
-    fn max(&self) -> u32 {
-        self.with_state(|state| match self.kind {
+    fn max(&self) -> fdo::Result<u32> {
+        state_for(&self.state, |state| match self.kind {
             RangeKind::Allowed => state.allowed_range().1,
             RangeKind::Initial => *state.startup_initial_range().end(),
         })
-    }
-}
-
-impl CurrentRangeIface {
-    fn with_state<R>(&self, f: impl FnOnce(&Governor) -> R) -> R {
-        let state = self.state.lock().expect("D-Bus state lock poisoned");
-        f(&state)
-    }
-}
-
-impl ReadOnlyRangeIface {
-    fn with_state<R>(&self, f: impl FnOnce(&Governor) -> R) -> R {
-        let state = self.state.lock().expect("D-Bus state lock poisoned");
-        f(&state)
     }
 }
 
