@@ -36,7 +36,7 @@ impl Bc250PciTransport {
         self.file = None;
     }
 
-    fn with_locked_config<T>(&self, f: impl FnOnce(&File) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_locked_config<T>(&self, f: impl FnOnce(&File) -> Result<T>) -> Result<T> {
         let file = self.file.as_ref().ok_or(SmuError::TransportNotOpened)?;
 
         if self.use_flock {
@@ -66,21 +66,25 @@ impl Bc250PciTransport {
     }
 
     pub fn read_smu_reg(&self, reg: u32) -> Result<u32> {
-        self.with_locked_config(|file| {
-            let mut buf = [0u8; 4];
-            file.write_all_at(&reg.to_le_bytes(), 0xB8)?;
-            file.read_exact_at(&mut buf, 0xBC)?;
-            Ok(u32::from_le_bytes(buf))
-        })
+        self.with_locked_config(|file| read_reg_at(file, reg))
     }
 
     pub fn write_smu_reg(&self, reg: u32, value: u32) -> Result<()> {
-        self.with_locked_config(|file| {
-            file.write_all_at(&reg.to_le_bytes(), 0xB8)?;
-            file.write_all_at(&value.to_le_bytes(), 0xBC)?;
-            Ok(())
-        })
+        self.with_locked_config(|file| write_reg_at(file, reg, value))
     }
+}
+
+pub(crate) fn read_reg_at(file: &File, reg: u32) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    file.write_all_at(&reg.to_le_bytes(), 0xB8)?;
+    file.read_exact_at(&mut buf, 0xBC)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+pub(crate) fn write_reg_at(file: &File, reg: u32, value: u32) -> Result<()> {
+    file.write_all_at(&reg.to_le_bytes(), 0xB8)?;
+    file.write_all_at(&value.to_le_bytes(), 0xBC)?;
+    Ok(())
 }
 
 impl Drop for Bc250PciTransport {

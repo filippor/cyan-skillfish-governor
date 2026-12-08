@@ -1,5 +1,5 @@
 use super::smu_errors::{Result, SmuError};
-use super::transport::Bc250PciTransport;
+use super::transport::{Bc250PciTransport, read_reg_at, write_reg_at};
 use std::sync::{Arc, Mutex};
 
 #[repr(u8)]
@@ -56,12 +56,14 @@ impl Bc250Mailbox {
         let _guard = self.lock.lock().unwrap();
         let transport = &self.transport;
 
-        transport.write_smu_reg(self.rsp_addr, 0)?;
-        transport.write_smu_reg(self.arg_addr, arg)?;
-        transport.write_smu_reg(self.arg_addr + 4, arg_high.unwrap_or(0))?;
-        transport.write_smu_reg(self.cmd_addr, msg_id)?;
+        transport.with_locked_config(|file| {
+            write_reg_at(file, self.rsp_addr, 0)?;
+            write_reg_at(file, self.arg_addr, arg)?;
+            write_reg_at(file, self.arg_addr + 4, arg_high.unwrap_or(0))?;
+            write_reg_at(file, self.cmd_addr, msg_id)?;
 
-        self.wait_done()
+            wait_done_under_lock(file, self.rsp_addr, self.timeout)
+        })
     }
 
     pub fn read_arg(&self) -> Result<u32> {
@@ -75,20 +77,19 @@ impl Bc250Mailbox {
         let transport = &self.transport;
         transport.read_smu_reg(self.arg_addr + 4)
     }
+}
 
-    fn wait_done(&self) -> Result<SmuStatus> {
-        let transport = &self.transport;
-        let mut remaining = self.timeout;
+fn wait_done_under_lock(file: &std::fs::File, rsp_addr: u32, timeout: u32) -> Result<SmuStatus> {
+    let mut remaining = timeout;
 
-        while remaining > 0 {
-            remaining -= 1;
-            let status = transport.read_smu_reg(self.rsp_addr)?;
+    while remaining > 0 {
+        remaining -= 1;
+        let status = read_reg_at(file, rsp_addr)?;
 
-            if let Some(smu_status) = SmuStatus::from_u32(status) {
-                return Ok(smu_status);
-            }
+        if let Some(smu_status) = SmuStatus::from_u32(status) {
+            return Ok(smu_status);
         }
-
-        Err(SmuError::Timeout)
     }
+
+    Err(SmuError::Timeout)
 }
