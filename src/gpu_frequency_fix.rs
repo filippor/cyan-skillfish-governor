@@ -9,6 +9,7 @@ const SMU_BDF: &str = "0000:00:00.0";
 pub struct GpuFrequencyFix {
     smu: Bc250Smu,
     overlay: BindOverlay,
+    last_written_mhz: Option<u32>,
 }
 
 impl GpuFrequencyFix {
@@ -29,7 +30,11 @@ impl GpuFrequencyFix {
         let overlay =
             BindOverlay::create(PATCHED_FREQ_PATH, freq_path, initial_frequency.as_bytes())?;
 
-        Ok(Self { smu, overlay })
+        Ok(Self {
+            smu,
+            overlay,
+            last_written_mhz: None,
+        })
     }
 
     pub fn update(&mut self) -> io::Result<()> {
@@ -38,8 +43,13 @@ impl GpuFrequencyFix {
             .get_gfx_frequency()
             .map_err(|e| io::Error::other(format!("gfxclk SMU read failed: {e}")))?;
         trace!("patching hwmon gfxclk: {mhz} MHz");
+        if self.last_written_mhz == Some(mhz) {
+            return Ok(());
+        }
         self.overlay
-            .replace(format!("{}\n", u64::from(mhz) * 1_000_000).as_bytes())
+            .replace(format!("{}\n", u64::from(mhz) * 1_000_000).as_bytes())?;
+        self.last_written_mhz = Some(mhz);
+        Ok(())
     }
 
     pub fn shutdown(&self) -> io::Result<()> {
