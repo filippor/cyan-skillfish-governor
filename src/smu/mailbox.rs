@@ -66,6 +66,25 @@ impl Bc250Mailbox {
         })
     }
 
+    pub fn send_and_read_arg(
+        &self,
+        msg_id: u32,
+        arg: u32,
+        arg_high: Option<u32>,
+    ) -> Result<(SmuStatus, u32)> {
+        let _guard = self.lock.lock().unwrap();
+        let transport = &self.transport;
+        transport.with_locked_config(|file| {
+            write_reg_at(file, self.rsp_addr, 0)?;
+            write_reg_at(file, self.arg_addr, arg)?;
+            write_reg_at(file, self.arg_addr + 4, arg_high.unwrap_or(0))?;
+            write_reg_at(file, self.cmd_addr, msg_id)?;
+            let status = wait_done_under_lock(file, self.rsp_addr, self.timeout)?;
+            let value = read_reg_at(file, self.arg_addr)?;
+            Ok((status, value))
+        })
+    }
+
     pub fn read_arg(&self) -> Result<u32> {
         let _guard = self.lock.lock().unwrap();
         let transport = &self.transport;
