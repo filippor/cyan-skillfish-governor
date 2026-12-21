@@ -6,7 +6,7 @@ use log::debug;
 use log::info;
 use log::warn;
 
-use std::{collections::BTreeMap, fs::File, io::Error as IoError, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs::File, io::Error as IoError, path::PathBuf, sync::Arc, time::Duration};
 
 #[path = "gpu/kernel_freq_strategy.rs"]
 mod kernel_freq_strategy;
@@ -20,6 +20,8 @@ use process_usage_strategy::ProcessUsageStrategy;
 #[path = "gpu/sysfs_temp_strategy.rs"]
 mod sysfs_temp_strategy;
 use sysfs_temp_strategy::SysfsTempStrategy;
+
+pub const SMU_BDF: &str = "0000:00:00.0";
 
 trait FreqStrategy: Send {
     fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()>;
@@ -68,6 +70,7 @@ pub struct Gpu {
     usage_strategy: Box<dyn UsageStrategy + Send>,
     safe_points: BTreeMap<u32, u32>,
     location: BUS_INFO,
+    smu: Option<Arc<Bc250Smu>>,
 }
 
 impl Gpu {
@@ -92,8 +95,23 @@ impl Gpu {
             gpu_temp_read.as_config_value()
         );
 
+        let smu = match gpu_set_method {
+            GpuSetMethod::Smu => {
+                let smu = Arc::new(Bc250Smu::new(SMU_BDF, true, true, 500)?);
+                smu.check_test_message()?;
+                info!("SMU communication verified");
+                smu.set_gpu_max_temperature(80)?;
+                smu.unforce_gfx_freq()?;
+                smu.unforce_gfx_vid()?;
+                Some(smu)
+            }
+            GpuSetMethod::Kernel => None,
+        };
+
         let freq_strategy: Box<dyn FreqStrategy + Send> = match gpu_set_method {
-            GpuSetMethod::Smu => Box::new(SmuFreqStrategy::new()?),
+            GpuSetMethod::Smu => Box::new(SmuFreqStrategy {
+                smu: smu.as_ref().expect("smu present for Smu set method").clone(),
+            }),
             GpuSetMethod::Kernel => {
                 Box::new(KernelFreqStrategy::new(location.get_drm_render_path()?)?)
             }
@@ -117,6 +135,7 @@ impl Gpu {
         };
 
         Ok(Gpu {
+            smu,
             temp_strategy: init_temp_strategy(gpu_temp_read, &location)?,
             min_freq: *safe_points
                 .first_key_value()
@@ -135,6 +154,10 @@ impl Gpu {
 
     pub fn get_sysfs_path(&self) -> PathBuf {
         self.location.get_sysfs_path()
+    }
+
+    pub fn smu(&self) -> Option<Arc<Bc250Smu>> {
+        self.smu.clone()
     }
 
     pub fn poll_and_get_load(&mut self) -> Result<(f32, u32)> {
@@ -270,19 +293,7 @@ fn init_device_handle(render_path: PathBuf) -> Result<DeviceHandle> {
     Ok(dev_handle)
 }
 struct SmuFreqStrategy {
-    smu: Bc250Smu,
-}
-
-impl SmuFreqStrategy {
-    fn new() -> Result<Self> {
-        let smu = Bc250Smu::new("0000:00:00.0", true, true, 500)?;
-        smu.check_test_message()?;
-        info!("SMU communication verified");
-        smu.set_gpu_max_temperature(80)?;
-        smu.unforce_gfx_freq()?;
-        smu.unforce_gfx_vid()?;
-        Ok(Self { smu })
-    }
+    smu: Arc<Bc250Smu>,
 }
 
 impl FreqStrategy for SmuFreqStrategy {

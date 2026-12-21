@@ -11,7 +11,8 @@ use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use config::{Config, GovernorParams};
 use governor::Governor;
-use gpu::Gpu;
+use gpu::{Gpu, SMU_BDF};
+use cyan_skillfish_governor_smu::Bc250Smu;
 use gpu_frequency_fix::GpuFrequencyFix;
 use gpu_usage_fix::GpuUsageFix;
 use log::{error, info};
@@ -63,7 +64,11 @@ fn main() -> Result<()> {
     };
     let gpu_frequency_fix = if config.gpu_usage.fix_freq {
         info!("GPU frequency fix enabled");
-        Some(GpuFrequencyFix::start(gpu.get_sysfs_path())?)
+        let smu = match gpu.smu() {
+            Some(smu) => smu,
+            None => Arc::new(Bc250Smu::new(SMU_BDF, true, true, 500)?),
+        };
+        Some(GpuFrequencyFix::start(gpu.get_sysfs_path(), smu)?)
     } else {
         None
     };

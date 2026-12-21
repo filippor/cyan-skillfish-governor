@@ -1,21 +1,18 @@
 use crate::bind_overlay::BindOverlay;
 use cyan_skillfish_governor_smu::Bc250Smu;
 use log::trace;
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{fs, io, path::{Path, PathBuf}, sync::Arc};
 
 const PATCHED_FREQ_PATH: &str = "/dev/shm/patched_freq_metrics";
-const SMU_BDF: &str = "0000:00:00.0";
 
 pub struct GpuFrequencyFix {
-    smu: Bc250Smu,
+    smu: Arc<Bc250Smu>,
     overlay: BindOverlay,
     last_written_mhz: Option<u32>,
 }
 
 impl GpuFrequencyFix {
-    pub fn start(device_path: PathBuf) -> io::Result<Self> {
-        let smu = Bc250Smu::new(SMU_BDF, true, true, 500)
-            .map_err(|e| io::Error::other(format!("SMU init for gfxclk fix failed: {e}")))?;
+    pub fn start(device_path: PathBuf, smu: Arc<Bc250Smu>) -> io::Result<Self> {
         let freq_path = find_hwmon_freq_path(&device_path)?;
         let freq_path = freq_path
             .to_str()
