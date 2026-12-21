@@ -89,6 +89,7 @@ fn wait_done_under_lock(file: &std::fs::File, rsp_addr: u32, timeout: u32) -> Re
         if let Some(smu_status) = SmuStatus::from_u32(status) {
             return Ok(smu_status);
         }
+        std::thread::yield_now();
     }
 
     Err(SmuError::Timeout)
