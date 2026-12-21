@@ -1,6 +1,6 @@
 use crate::app_error::Result;
 use crate::config::GovernorParams;
-use crate::gpu::GPU;
+use crate::gpu::Gpu;
 use crate::gpu_frequency_fix::GpuFrequencyFix;
 use crate::gpu_usage_fix::GpuUsageFix;
 use log::{debug, error, info};
@@ -11,7 +11,7 @@ const UP_EVENTS: i16 = 2;
 
 pub struct Governor {
     params: GovernorParams,
-    gpu: GPU,
+    gpu: Gpu,
     gpu_usage_fix: Option<GpuUsageFix>,
     gpu_frequency_fix: Option<GpuFrequencyFix>,
     curr_freq: u32,
@@ -29,7 +29,7 @@ pub struct Governor {
 impl Governor {
     pub fn new(
         params: GovernorParams,
-        gpu: GPU,
+        gpu: Gpu,
         gpu_usage_fix: Option<GpuUsageFix>,
         gpu_frequency_fix: Option<GpuFrequencyFix>,
     ) -> Result<Self> {
@@ -38,7 +38,7 @@ impl Governor {
         let max_freq = *params.allowed_frequency_range.end();
         let requested_range = params.initial_frequency_range.clone();
         let startup_initial_range = params.initial_frequency_range.clone();
-        let target_cycle_interval = params.adjustment_interval.clone();
+        let target_cycle_interval = params.adjustment_interval;
         Ok(Self {
             params,
             gpu,
@@ -78,6 +78,7 @@ impl Governor {
                 {
                     error!("GPU frequency fix write failed: {err}");
                 }
+                self.usage_fix_cycle = 0;
             }
         }
 
@@ -86,15 +87,17 @@ impl Governor {
             return Ok(());
         }
         let (next_target, next_status, should_apply_change) = compute_frequency_decision(
-            self.curr_freq,
-            self.target_freq,
-            self.status,
-            self.max_freq,
-            *self.requested_range.start(),
-            self.performance_mode,
-            average_load,
-            burst_length,
-            &self.params,
+            FrequencyDecisionInputs {
+                curr_freq: self.curr_freq,
+                target_freq: self.target_freq,
+                status: self.status,
+                max_freq: self.max_freq,
+                requested_start: *self.requested_range.start(),
+                performance_mode: self.performance_mode,
+                average_load,
+                burst_length,
+                params: &self.params,
+            },
         );
         self.target_freq = next_target;
         self.status = next_status;
@@ -316,7 +319,6 @@ impl Governor {
             return Err(
                 "temperature recovery must be lower than throttling, or 0 to ignore".into(),
             );
-        } else {
         }
 
         // Only modify after all validations pass
@@ -423,17 +425,30 @@ impl Governor {
     }
 }
 
-fn compute_frequency_decision(
+struct FrequencyDecisionInputs<'a> {
     curr_freq: u32,
-    mut target_freq: u32,
-    mut status: i16,
+    target_freq: u32,
+    status: i16,
     max_freq: u32,
     requested_start: u32,
     performance_mode: bool,
     average_load: f32,
     burst_length: u32,
-    params: &GovernorParams,
-) -> (u32, i16, bool) {
+    params: &'a GovernorParams,
+}
+
+fn compute_frequency_decision(inputs: FrequencyDecisionInputs) -> (u32, i16, bool) {
+    let FrequencyDecisionInputs {
+        curr_freq,
+        mut target_freq,
+        mut status,
+        max_freq,
+        requested_start,
+        performance_mode,
+        average_load,
+        burst_length,
+        params,
+    } = inputs;
     if performance_mode {
         target_freq = max_freq;
         return (target_freq, status, curr_freq != target_freq);
@@ -474,7 +489,7 @@ fn compute_frequency_decision(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_frequency_decision;
+    use super::{compute_frequency_decision, FrequencyDecisionInputs};
     use crate::config::{GovernorParams, TemperatureConfig};
 
     fn sample_params() -> GovernorParams {
@@ -500,8 +515,17 @@ mod tests {
     #[test]
     fn run_iteration_decision_perf_mode_targets_max() {
         let p = sample_params();
-        let (target, status, should_apply) =
-            compute_frequency_decision(600, 600, 0, 1000, 400, true, 0.1, 0, &p);
+        let (target, status, should_apply) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 600,
+            target_freq: 600,
+            status: 0,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: true,
+            average_load: 0.1,
+            burst_length: 0,
+            params: &p,
+        });
 
         assert_eq!(target, 1000);
         assert_eq!(status, 0);
@@ -511,8 +535,17 @@ mod tests {
     #[test]
     fn run_iteration_decision_burst_increases_target() {
         let p = sample_params();
-        let (target, _status, should_apply) =
-            compute_frequency_decision(600, 600, 0, 1000, 400, false, 1.0, 0, &p);
+        let (target, _status, should_apply) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 600,
+            target_freq: 600,
+            status: 0,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 1.0,
+            burst_length: 0,
+            params: &p,
+        });
 
         assert_eq!(target, 650);
         assert!(should_apply);
@@ -521,8 +554,17 @@ mod tests {
     #[test]
     fn run_iteration_decision_down_events_reduce_target() {
         let p = sample_params();
-        let (target, status, should_apply) =
-            compute_frequency_decision(700, 700, -9, 1000, 400, false, 0.2, 0, &p);
+        let (target, status, should_apply) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 700,
+            target_freq: 700,
+            status: -9,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 0.2,
+            burst_length: 0,
+            params: &p,
+        });
 
         assert_eq!(status, -10);
         assert_eq!(target, 690);
@@ -532,8 +574,17 @@ mod tests {
     #[test]
     fn run_iteration_decision_no_big_change_no_burst_no_apply() {
         let p = sample_params();
-        let (target, status, should_apply) =
-            compute_frequency_decision(700, 700, 0, 1000, 400, false, 0.85, 0, &p);
+        let (target, status, should_apply) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 700,
+            target_freq: 700,
+            status: 0,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 0.85,
+            burst_length: 0,
+            params: &p,
+        });
 
         assert_eq!(target, 700);
         assert_eq!(status, 0);
