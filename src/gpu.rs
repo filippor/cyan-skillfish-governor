@@ -60,7 +60,7 @@ impl TempStrategy for DrmTempStrategy {
     }
 }
 
-pub struct GPU {
+pub struct Gpu {
     temp_strategy: Box<dyn TempStrategy + Send>,
     pub min_freq: u32,
     pub max_freq: u32,
@@ -70,14 +70,14 @@ pub struct GPU {
     location: BUS_INFO,
 }
 
-impl GPU {
+impl Gpu {
     pub fn new(
         safe_points: BTreeMap<u32, u32>,
         gpu_set_method: GpuSetMethod,
         gpu_usage_method: GpuUsageMethod,
         gpu_temp_read: GpuTempRead,
         sampling_interval: Duration,
-    ) -> Result<GPU> {
+    ) -> Result<Gpu> {
         let location = BUS_INFO {
             domain: 0,
             bus: 1,
@@ -116,7 +116,7 @@ impl GPU {
             }
         };
 
-        Ok(GPU {
+        Ok(Gpu {
             temp_strategy: init_temp_strategy(gpu_temp_read, &location)?,
             min_freq: *safe_points
                 .first_key_value()

@@ -83,6 +83,7 @@ impl Bc250Smu {
         self.get_queue(queue)?.read_arg_high()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_message(
         &self,
         queue_id: u8,

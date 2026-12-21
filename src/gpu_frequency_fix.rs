@@ -1,7 +1,7 @@
 use crate::bind_overlay::BindOverlay;
 use cyan_skillfish_governor_smu::Bc250Smu;
 use log::trace;
-use std::{fs, io, path::PathBuf};
+use std::{fs, io, path::{Path, PathBuf}};
 
 const PATCHED_FREQ_PATH: &str = "/dev/shm/patched_freq_metrics";
 const SMU_BDF: &str = "0000:00:00.0";
@@ -20,7 +20,7 @@ impl GpuFrequencyFix {
             .to_str()
             .ok_or_else(|| io::Error::other("hwmon frequency path contains invalid UTF-8"))?;
 
-        let initial_frequency = fs::read_to_string(&freq_path).map_err(|error| {
+        let initial_frequency = fs::read_to_string(freq_path).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("failed to read GPU frequency sysfs file '{freq_path}': {error}"),
@@ -47,7 +47,7 @@ impl GpuFrequencyFix {
     }
 }
 
-fn find_hwmon_freq_path(device_path: &PathBuf) -> io::Result<PathBuf> {
+fn find_hwmon_freq_path(device_path: &Path) -> io::Result<PathBuf> {
     let hwmon_dir = device_path.join("hwmon");
     let entries = fs::read_dir(&hwmon_dir).map_err(|error| {
         io::Error::new(

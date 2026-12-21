@@ -164,7 +164,7 @@ impl Bc250Smu {
         self.send_message(
             0,
             0x2C,
-            (mask & 0xFF) as u32,
+            mask as u32,
             None,
             Some(pack_u32),
             None,

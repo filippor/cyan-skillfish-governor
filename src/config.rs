@@ -1,5 +1,5 @@
 use crate::app_error::Result;
-use crate::gpu::GPU;
+use crate::gpu::Gpu;
 use log::{info, warn};
 use std::ops::RangeInclusive;
 use std::{
@@ -158,7 +158,7 @@ impl Config {
         })
     }
 
-    pub fn to_governor_params(&self, gpu: &GPU) -> GovernorParams {
+    pub fn to_governor_params(&self, gpu: &Gpu) -> GovernorParams {
         let adjustment_millis = self.timing.adjustment_interval.as_millis() as f32;
         let allowed_frequency_range = gpu.min_freq..=gpu.max_freq;
         let initial_frequency_range = {

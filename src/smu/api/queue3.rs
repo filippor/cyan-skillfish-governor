@@ -265,7 +265,7 @@ impl Bc250Smu {
     }
 
     pub fn set_cpu_vid_offset(&self, offset: i8) -> Result<()> {
-        if offset < -5 || offset > 5 {
+        if !(-5..=5).contains(&offset) {
             return Err(crate::smu::smu_errors::SmuError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Offset must be in range -5 to 5",
@@ -276,7 +276,7 @@ impl Bc250Smu {
     }
 
     pub fn set_gfx_vid_offset(&self, offset: i8) -> Result<()> {
-        if offset < -5 || offset > 5 {
+        if !(-5..=5).contains(&offset) {
             return Err(crate::smu::smu_errors::SmuError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Offset must be in range -5 to 5",

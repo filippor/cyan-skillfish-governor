@@ -11,7 +11,7 @@ use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use config::{Config, GovernorParams};
 use governor::Governor;
-use gpu::GPU;
+use gpu::Gpu;
 use gpu_frequency_fix::GpuFrequencyFix;
 use gpu_usage_fix::GpuUsageFix;
 use log::{error, info};
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
 
     let config = load_config(args.config_path.as_deref())?;
 
-    let gpu = GPU::new(
+    let gpu = Gpu::new(
         config.safe_points.clone(),
         config.gpu.set_method,
         config.gpu_usage.method,
@@ -136,7 +136,7 @@ fn init_logger(verbose: Verbosity<InfoLevel>) {
 }
 
 fn install_signal_handler(shutdown_tx: Sender<()>) -> Result<()> {
-    let mut signals = Signals::new(&[SIGINT, SIGTERM])?;
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
     std::thread::spawn(move || {
         for _sig in signals.forever() {
             let _ = shutdown_tx.send(());
