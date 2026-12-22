@@ -18,7 +18,7 @@ pub struct Governor {
     target_freq: u32,
     status: i16,
     usage_fix_cycle: u32,
-    max_freq: u32,
+    thermal_limit: u32,
     requested_range: RangeInclusive<u32>,
     startup_initial_range: RangeInclusive<u32>,
     performance_mode: bool,
@@ -40,7 +40,7 @@ impl Governor {
         gpu.get_freq()?;
         let curr_freq = 0;
         let target_freq = *params.allowed_frequency_range.start();
-        let max_freq = *params.allowed_frequency_range.end();
+        let thermal_limit = *params.allowed_frequency_range.end();
         let requested_range = params.initial_frequency_range.clone();
         let startup_initial_range = params.initial_frequency_range.clone();
         let target_cycle_interval = params.adjustment_interval;
@@ -53,7 +53,7 @@ impl Governor {
             target_freq,
             status: 0,
             usage_fix_cycle: 0,
-            max_freq,
+            thermal_limit,
             requested_range,
             startup_initial_range,
             performance_mode: false,
@@ -87,7 +87,7 @@ impl Governor {
             }
         }
 
-        let temp = self.update_max_freq_for_temperature()?;
+        let temp = self.update_thermal_limit()?;
         if self.test_mode {
             return Ok(());
         }
@@ -96,7 +96,7 @@ impl Governor {
                 curr_freq: self.curr_freq,
                 target_freq: self.target_freq,
                 status: self.status,
-                max_freq: self.max_freq,
+                max_freq: self.max_freq(),
                 requested_start: *self.requested_range.start(),
                 performance_mode: self.performance_mode,
                 average_load,
@@ -173,9 +173,6 @@ impl Governor {
         self.performance_mode = true;
         self.test_mode = false;
         self.requested_range = *self.startup_initial_range.start()..=frequency;
-        if self.max_freq > frequency {
-            self.max_freq = frequency;
-        }
         Ok(())
     }
 
@@ -274,9 +271,6 @@ impl Governor {
             }
             _ => unreachable!("range validation should have rejected invalid input"),
         }
-        if self.max_freq > *self.requested_range.end() {
-            self.max_freq = *self.requested_range.end();
-        }
         Ok(())
     }
     pub fn target_cycle_interval(&self) -> Duration {
@@ -335,9 +329,6 @@ impl Governor {
             self.params.temperature.throttling_recovery_temp = Some(recovery);
         }
 
-        if self.max_freq > *self.requested_range.end() {
-            self.max_freq = *self.requested_range.end();
-        }
         info!(
             "Temperature thresholds updated at runtime: throttling={}C, recovery={}C",
             self.params.temperature.throttling_temp.unwrap_or(0),
@@ -410,23 +401,51 @@ impl Governor {
         )
     }
 
-    fn update_max_freq_for_temperature(&mut self) -> Result<u32> {
+    fn max_freq(&self) -> u32 {
+        self.thermal_limit.min(*self.requested_range.end())
+    }
+
+    fn update_thermal_limit(&mut self) -> Result<u32> {
         let temp = self.gpu.read_temperature()?;
-        if let Some(max_temp) = self.params.temperature.throttling_temp {
-            let min_freq = *self.params.allowed_frequency_range.start();
-            if temp > max_temp && self.max_freq > min_freq + self.params.significant_change {
-                self.max_freq -= self.params.significant_change;
-                debug!("throttling temp {temp} freq {}", self.max_freq);
-            } else if let Some(recovery_temp) = self.params.temperature.throttling_recovery_temp
-                && temp < recovery_temp
-                && self.max_freq != *self.requested_range.end()
-            {
-                self.max_freq = *self.requested_range.end();
-                debug!("recover throttling temp {temp} freq {}", self.max_freq);
-            }
+        let thermal_limit = next_thermal_limit(
+            self.thermal_limit,
+            *self.params.allowed_frequency_range.start()..=*self.requested_range.end(),
+            temp,
+            &self.params,
+        );
+        if thermal_limit != self.thermal_limit {
+            debug!("thermal limit {thermal_limit} MHz at temp {temp}");
+            self.thermal_limit = thermal_limit;
         }
 
         Ok(temp)
+    }
+}
+
+fn next_thermal_limit(
+    thermal_limit: u32,
+    range: RangeInclusive<u32>,
+    temp: u32,
+    params: &GovernorParams,
+) -> u32 {
+    let Some(throttling_temp) = params.temperature.throttling_temp else {
+        return thermal_limit;
+    };
+    let max_freq = thermal_limit.min(*range.end());
+    let cooled_down = params
+        .temperature
+        .throttling_recovery_temp
+        .is_some_and(|recovery_temp| temp < recovery_temp);
+    if temp > throttling_temp {
+        if max_freq > *range.start() + params.significant_change {
+            max_freq - params.significant_change
+        } else {
+            thermal_limit
+        }
+    } else if cooled_down {
+        *params.allowed_frequency_range.end()
+    } else {
+        thermal_limit
     }
 }
 
@@ -494,7 +513,9 @@ fn compute_frequency_decision(inputs: FrequencyDecisionInputs) -> (u32, i16, boo
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_frequency_decision, FrequencyDecisionInputs};
+    use super::{
+        FrequencyDecisionInputs, compute_frequency_decision, next_thermal_limit,
+    };
     use crate::config::{GovernorParams, TemperatureConfig};
 
     fn sample_params() -> GovernorParams {
@@ -626,5 +647,43 @@ mod tests {
         assert_eq!(target, 700);
         assert_eq!(status, 0);
         assert!(!should_apply);
+    }
+
+    #[test]
+    fn thermal_limit_drops_below_the_current_maximum_when_too_hot() {
+        let p = sample_params();
+
+        assert_eq!(next_thermal_limit(1200, 300..=1000, 86, &p), 990);
+        assert_eq!(next_thermal_limit(990, 300..=1000, 86, &p), 980);
+    }
+
+    #[test]
+    fn thermal_limit_stops_above_the_lowest_clock() {
+        let p = sample_params();
+
+        assert_eq!(next_thermal_limit(310, 300..=1000, 86, &p), 310);
+    }
+
+    #[test]
+    fn thermal_limit_holds_between_recovery_and_throttling() {
+        let p = sample_params();
+
+        assert_eq!(next_thermal_limit(900, 300..=1000, 82, &p), 900);
+    }
+
+    #[test]
+    fn thermal_limit_lifts_once_cooled_to_recovery() {
+        let p = sample_params();
+
+        assert_eq!(next_thermal_limit(900, 300..=1000, 79, &p), 1200);
+    }
+
+    #[test]
+    fn thermal_limit_stays_lifted_while_warm_so_a_raised_request_applies() {
+        let p = sample_params();
+
+        let limit = next_thermal_limit(1200, 300..=800, 82, &p);
+
+        assert_eq!(limit.min(1000), 1000);
     }
 }
