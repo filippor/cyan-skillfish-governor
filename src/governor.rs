@@ -120,14 +120,7 @@ impl Governor {
             self.curr_freq = self.target_freq;
         }
 
-        self.target_cycle_interval = if self.performance_mode {
-            self.params
-                .adjustment_interval
-                .checked_mul(self.params.flush_every.max(1))
-                .unwrap_or(Duration::MAX)
-        } else {
-            self.params.adjustment_interval
-        };
+        self.target_cycle_interval = cycle_interval(&self.params, self.performance_mode, temp);
 
         Ok(())
     }
@@ -436,6 +429,21 @@ fn next_usage_fix_cycle(cycle: u32, flush_every: u32, performance_mode: bool) ->
     }
 }
 
+fn cycle_interval(params: &GovernorParams, performance_mode: bool, temp: u32) -> Duration {
+    let too_hot = params
+        .temperature
+        .throttling_temp
+        .is_some_and(|throttling_temp| temp > throttling_temp);
+    if performance_mode && !too_hot {
+        params
+            .adjustment_interval
+            .checked_mul(params.flush_every.max(1))
+            .unwrap_or(Duration::MAX)
+    } else {
+        params.adjustment_interval
+    }
+}
+
 fn compute_frequency_decision(
     curr_freq: u32,
     mut target_freq: u32,
@@ -487,8 +495,9 @@ fn compute_frequency_decision(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_frequency_decision, next_usage_fix_cycle};
+    use super::{compute_frequency_decision, cycle_interval, next_usage_fix_cycle};
     use crate::config::{GovernorParams, TemperatureConfig};
+    use std::time::Duration;
 
     fn sample_params() -> GovernorParams {
         GovernorParams {
@@ -573,5 +582,26 @@ mod tests {
         let (_, flush) = next_usage_fix_cycle(0, 10, true);
 
         assert!(flush);
+    }
+
+    #[test]
+    fn cycle_interval_is_the_adjustment_interval_normally() {
+        let p = sample_params();
+
+        assert_eq!(cycle_interval(&p, false, 60), Duration::from_micros(20_000));
+    }
+
+    #[test]
+    fn cycle_interval_slows_down_in_performance_mode() {
+        let p = sample_params();
+
+        assert_eq!(cycle_interval(&p, true, 60), Duration::from_micros(200_000));
+    }
+
+    #[test]
+    fn cycle_interval_stays_fast_in_performance_mode_while_too_hot() {
+        let p = sample_params();
+
+        assert_eq!(cycle_interval(&p, true, 86), Duration::from_micros(20_000));
     }
 }
