@@ -66,8 +66,13 @@ impl Governor {
         };
 
         if self.gpu_usage_fix.is_some() || self.gpu_frequency_fix.is_some() {
-            self.usage_fix_cycle += 1;
-            if self.performance_mode || self.usage_fix_cycle >= self.params.flush_every {
+            let (cycle, flush) = next_usage_fix_cycle(
+                self.usage_fix_cycle,
+                self.params.flush_every,
+                self.performance_mode,
+            );
+            self.usage_fix_cycle = cycle;
+            if flush {
                 if let Some(fix) = self.gpu_usage_fix.as_mut()
                     && let Err(err) = fix.set_usage_percent(average_load * 100.0)
                 {
@@ -423,6 +428,14 @@ impl Governor {
     }
 }
 
+fn next_usage_fix_cycle(cycle: u32, flush_every: u32, performance_mode: bool) -> (u32, bool) {
+    if performance_mode || cycle + 1 >= flush_every {
+        (0, true)
+    } else {
+        (cycle + 1, false)
+    }
+}
+
 fn compute_frequency_decision(
     curr_freq: u32,
     mut target_freq: u32,
@@ -474,7 +487,7 @@ fn compute_frequency_decision(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_frequency_decision;
+    use super::{compute_frequency_decision, next_usage_fix_cycle};
     use crate::config::{GovernorParams, TemperatureConfig};
 
     fn sample_params() -> GovernorParams {
@@ -538,5 +551,27 @@ mod tests {
         assert_eq!(target, 700);
         assert_eq!(status, 0);
         assert!(!should_apply);
+    }
+
+    #[test]
+    fn usage_fix_flushes_once_every_flush_every_cycles() {
+        let mut cycle = 0;
+        let mut flushed_on = Vec::new();
+        for iteration in 1..=25 {
+            let (next, flush) = next_usage_fix_cycle(cycle, 10, false);
+            cycle = next;
+            if flush {
+                flushed_on.push(iteration);
+            }
+        }
+
+        assert_eq!(flushed_on, vec![10, 20]);
+    }
+
+    #[test]
+    fn usage_fix_flushes_every_cycle_in_performance_mode() {
+        let (_, flush) = next_usage_fix_cycle(0, 10, true);
+
+        assert!(flush);
     }
 }
