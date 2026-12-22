@@ -30,7 +30,7 @@ Steam launch example:
 Command wrapper mode:
   cyan-skillfish-performance-mode some-game
   cyan-skillfish-performance-mode --fixed-frequency 1200 some-game
-  cyan-skillfish-performance-mode --range 500 1500 some-game
+  cyan-skillfish-performance-mode --range 1000 1500 some-game
   - Enables performance mode before running the command
   - Disables performance mode when the command exits
 EOF

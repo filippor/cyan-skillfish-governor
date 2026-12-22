@@ -276,7 +276,7 @@ Prerequisites:
 ```bash
 cyan-skillfish-performance-mode --on
 cyan-skillfish-performance-mode --fixed-frequency 1200
-cyan-skillfish-performance-mode --range 500 1500
+cyan-skillfish-performance-mode --range 1000 1500
 cyan-skillfish-performance-mode --off
 cyan-skillfish-performance-mode --status
 ```
@@ -286,7 +286,7 @@ cyan-skillfish-performance-mode --status
 ```bash
 cyan-skillfish-performance-mode mangohud %command%
 cyan-skillfish-performance-mode --fixed-frequency 1200 mangohud %command%
-cyan-skillfish-performance-mode --range 700 1500 some-game
+cyan-skillfish-performance-mode --range 1200 1500 some-game
 ```
 
 3. Steam launch option example:
@@ -310,6 +310,8 @@ D-Bus service exposed when `dbus.enabled = true`:
 
 - **Service**: `com.cyanskillfish.Governor`
 - **Object**: `/com/cyanskillfish/Governor`
+
+Every runtime clock request (`SetFixedFrequency`, `SetRange`, `SetParameters`, the `Range/Current` properties and `Enabled`) must stay in the safe range: from the higher of the lowest `safe-points` frequency and `frequency-range.min`, up to the highest `safe-points` frequency. Thermal throttling also stops at its minimum. A fixed 500 MHz under game load hung the GPU on a BC-250. `TestMode` is not limited.
 
 ### PerformanceMode Interface
 
@@ -337,7 +339,7 @@ Range values are exposed on dedicated child objects:
 - Current range object: `/com/cyanskillfish/Governor/Range/Current` (read/write)
   - `min` (u32, read/write)
   - `max` (u32, read/write)
-- Allowed range object: `/com/cyanskillfish/Governor/Range/Allowed` (read-only)
+- Allowed range object: `/com/cyanskillfish/Governor/Range/Allowed` (read-only), the safe range
   - `min` (u32, read-only)
   - `max` (u32, read-only)
 - Initial range object: `/com/cyanskillfish/Governor/Range/Initial` (read-only)
@@ -362,7 +364,7 @@ For current range, use `0` for an open bound and keep the pair valid (`min <= ma
 # Performance Mode operations (available to all authenticated users)
 busctl --system set-property com.cyanskillfish.Governor /com/cyanskillfish/Governor com.cyanskillfish.Governor.PerformanceMode Enabled b true
 busctl --system call com.cyanskillfish.Governor /com/cyanskillfish/Governor com.cyanskillfish.Governor.PerformanceMode SetFixedFrequency u 1200
-busctl --system call com.cyanskillfish.Governor /com/cyanskillfish/Governor com.cyanskillfish.Governor.PerformanceMode SetRange uu 500 1500
+busctl --system call com.cyanskillfish.Governor /com/cyanskillfish/Governor com.cyanskillfish.Governor.PerformanceMode SetRange uu 1000 1500
 busctl --system call com.cyanskillfish.Governor /com/cyanskillfish/Governor com.cyanskillfish.Governor.PerformanceMode SetLoadTarget dd 0.80 0.95
 busctl --system call com.cyanskillfish.Governor /com/cyanskillfish/Governor com.cyanskillfish.Governor.PerformanceMode SetTemperatureThresholds uu 85 80
 busctl --system get-property com.cyanskillfish.Governor /com/cyanskillfish/Governor/Range/Allowed com.cyanskillfish.Governor.Range min
