@@ -6,6 +6,7 @@ mod governor;
 mod gpu;
 mod gpu_frequency_fix;
 mod gpu_usage_fix;
+mod safe_range;
 use app_error::{AppError, Result};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
