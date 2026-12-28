@@ -25,6 +25,8 @@ impl GpuUsageFix {
             .to_str()
             .ok_or_else(|| io::Error::other("metrics path contains invalid UTF-8"))?;
 
+        BindOverlay::unmount_stale(real_metrics_path);
+
         trace!("Opening real metrics: {real_metrics_path}");
         let mut real_file = OpenOptions::new()
             .read(true)
