@@ -1,4 +1,4 @@
-use crate::app_error::Result;
+use crate::app_error::{AppError, Result, combine_results};
 use crate::config::GovernorParams;
 use crate::gpu::Gpu;
 use crate::gpu_frequency_fix::GpuFrequencyFix;
@@ -91,8 +91,8 @@ impl Governor {
         if self.test_mode {
             return Ok(());
         }
-        let (next_target, next_status, should_apply_change) = compute_frequency_decision(
-            FrequencyDecisionInputs {
+        let (next_target, next_status, should_apply_change) =
+            compute_frequency_decision(FrequencyDecisionInputs {
                 curr_freq: self.curr_freq,
                 target_freq: self.target_freq,
                 status: self.status,
@@ -102,8 +102,7 @@ impl Governor {
                 average_load,
                 burst_length,
                 params: &self.params,
-            },
-        );
+            });
         self.target_freq = next_target;
         self.status = next_status;
 
@@ -123,14 +122,10 @@ impl Governor {
             self.curr_freq = self.target_freq;
         }
 
-        self.target_cycle_interval = if self.performance_mode {
-            self.params
-                .adjustment_interval
-                .checked_mul(self.params.flush_every.max(1))
-                .unwrap_or(Duration::MAX)
-        } else {
-            self.params.adjustment_interval
-        };
+        // Performance mode already flushes the overlays every iteration (see
+        // above), so stretching the cycle by flush_every would only slow the
+        // loop down 10x and delay thermal/D-Bus updates for no benefit.
+        self.target_cycle_interval = self.params.adjustment_interval;
 
         Ok(())
     }
@@ -351,21 +346,24 @@ impl Governor {
         Ok(())
     }
 
+    /// Run every cleanup step even when an earlier one fails, and return all
+    /// failures to the caller instead of swallowing them into `Ok(())`.
     pub fn shutdown(&mut self) -> Result<()> {
-        if let Some(fix) = self.gpu_usage_fix.as_mut()
-            && let Err(err) = fix.shutdown()
-        {
-            error!("GPU usage metrics fix cleanup failed: {err}");
-        }
-        if let Some(fix) = self.gpu_frequency_fix.as_mut()
-            && let Err(err) = fix.shutdown()
-        {
-            error!("GPU frequency fix cleanup failed: {err}");
-        }
-        if let Err(err) = self.gpu.shutdown() {
-            error!("System exit restore failed: {err}");
-        }
-        Ok(())
+        let usage_fix = self.gpu_usage_fix.as_mut().map_or(Ok(()), |fix| {
+            fix.shutdown().map_err(|err| {
+                AppError::from(format!("GPU usage metrics fix cleanup failed: {err}"))
+            })
+        });
+        let frequency_fix = self.gpu_frequency_fix.as_mut().map_or(Ok(()), |fix| {
+            fix.shutdown()
+                .map_err(|err| AppError::from(format!("GPU frequency fix cleanup failed: {err}")))
+        });
+        let gpu = self
+            .gpu
+            .shutdown()
+            .map_err(|err| AppError::from(format!("GPU frequency/voltage restore failed: {err}")));
+
+        combine_results([usage_fix, frequency_fix, gpu])
     }
 
     pub fn performance_mode_enabled(&self) -> bool {
@@ -432,10 +430,12 @@ fn next_thermal_limit(
         return thermal_limit;
     };
     let max_freq = thermal_limit.min(*range.end());
-    let cooled_down = params
-        .temperature
-        .throttling_recovery_temp
-        .is_some_and(|recovery_temp| temp < recovery_temp);
+    // Without an explicit recovery temperature, recover as soon as the GPU is
+    // back at/below the throttling temperature instead of latching forever.
+    let cooled_down = match params.temperature.throttling_recovery_temp {
+        Some(recovery_temp) => temp < recovery_temp,
+        None => temp <= throttling_temp,
+    };
     if temp > throttling_temp {
         if max_freq > *range.start() + params.significant_change {
             max_freq - params.significant_change
@@ -482,23 +482,32 @@ fn compute_frequency_decision(inputs: FrequencyDecisionInputs) -> (u32, i16, boo
         || params
             .burst_samples
             .is_some_and(|burst_samples| burst_length >= burst_samples);
+    // Ramp steps come from user config and can be huge; never overflow u32
+    // (a wrapped down-step would clamp straight to max_freq).
+    let down_events = params.down_events.max(1);
     if burst {
-        target_freq += params.burst_freq_step;
+        target_freq = target_freq.saturating_add(params.burst_freq_step);
     } else {
         if average_load > params.up_thresh && status <= UP_EVENTS {
-            status += UP_EVENTS;
+            // Count consecutive high-load samples; UP_EVENTS samples are
+            // required before stepping up.
+            status = status.saturating_add(1);
         } else if average_load < params.down_thresh && curr_freq > requested_start {
-            status -= 1;
+            status = status.saturating_sub(1);
         } else if status < 0 {
-            status += 1;
+            status = status.saturating_add(1);
         } else if status > 0 {
-            status -= 1;
+            status = status.saturating_sub(1);
         }
+        // Bound the counter: when a step is not applied (below
+        // significant_change) status is not reset, and unbounded decrement
+        // would eventually overflow i16.
+        status = status.clamp(-down_events, UP_EVENTS);
 
-        if status <= -params.down_events {
-            target_freq -= params.freq_step;
+        if status <= -down_events {
+            target_freq = target_freq.saturating_sub(params.freq_step);
         } else if status >= UP_EVENTS {
-            target_freq += params.freq_step;
+            target_freq = target_freq.saturating_add(params.freq_step);
         }
     }
 
@@ -514,7 +523,7 @@ fn compute_frequency_decision(inputs: FrequencyDecisionInputs) -> (u32, i16, boo
 #[cfg(test)]
 mod tests {
     use super::{
-        FrequencyDecisionInputs, compute_frequency_decision, next_thermal_limit,
+        FrequencyDecisionInputs, UP_EVENTS, compute_frequency_decision, next_thermal_limit,
     };
     use crate::config::{GovernorParams, TemperatureConfig};
 
@@ -647,6 +656,104 @@ mod tests {
         assert_eq!(target, 700);
         assert_eq!(status, 0);
         assert!(!should_apply);
+    }
+
+    #[test]
+    fn up_step_requires_two_consecutive_high_load_samples() {
+        let p = sample_params();
+        let step = |status| {
+            compute_frequency_decision(FrequencyDecisionInputs {
+                curr_freq: 600,
+                target_freq: 600,
+                status,
+                max_freq: 1000,
+                requested_start: 400,
+                performance_mode: false,
+                average_load: 0.97,
+                burst_length: 0,
+                params: &p,
+            })
+        };
+        // First high-load sample only counts; second reaches the threshold.
+        assert_eq!(step(0), (600, 1, false));
+        assert_eq!(step(1), (610, 2, true));
+    }
+
+    #[test]
+    fn huge_ramp_steps_saturate_instead_of_wrapping() {
+        let mut p = sample_params();
+        p.burst_freq_step = u32::MAX;
+        p.freq_step = u32::MAX;
+
+        let (target, _, _) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 600,
+            target_freq: 600,
+            status: 0,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 1.0,
+            burst_length: 0,
+            params: &p,
+        });
+        assert_eq!(target, 1000, "burst overflow must clamp to max_freq");
+
+        let (target, _, _) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 600,
+            target_freq: 600,
+            status: -10,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 0.2,
+            burst_length: 0,
+            params: &p,
+        });
+        assert_eq!(
+            target, 400,
+            "down-step underflow must clamp to requested_start"
+        );
+    }
+
+    #[test]
+    fn status_is_bounded_so_unapplied_steps_cannot_drift() {
+        let p = sample_params();
+        let (_, status, _) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 700,
+            target_freq: 700,
+            status: i16::MIN,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 0.2,
+            burst_length: 0,
+            params: &p,
+        });
+        assert_eq!(status, -p.down_events);
+
+        let (_, status, _) = compute_frequency_decision(FrequencyDecisionInputs {
+            curr_freq: 700,
+            target_freq: 700,
+            status: i16::MAX,
+            max_freq: 1000,
+            requested_start: 400,
+            performance_mode: false,
+            average_load: 0.97,
+            burst_length: 0,
+            params: &p,
+        });
+        assert_eq!(status, UP_EVENTS);
+    }
+
+    #[test]
+    fn thermal_limit_recovers_without_recovery_temp_once_cool() {
+        let mut p = sample_params();
+        p.temperature.throttling_recovery_temp = None;
+
+        // Throttled to 900, still above throttling temp: no recovery.
+        assert_eq!(next_thermal_limit(900, 300..=1000, 86, &p), 890);
+        // Back at the throttling temperature: recover (no hysteresis configured).
+        assert_eq!(next_thermal_limit(900, 300..=1000, 85, &p), 1200);
     }
 
     #[test]

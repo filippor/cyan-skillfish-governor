@@ -8,7 +8,7 @@ pub fn pack_u32(value: u32) -> u32 {
     value
 }
 
-/// Pack a signed 16-bit value into u32 (sign-extended to 32 bits)
+/// Pack a signed 16-bit value into the low 16 bits of a u32 (zero-extended)
 pub fn pack_s16(value: i16) -> u32 {
     let bytes = value.to_le_bytes();
     u32::from_le_bytes([bytes[0], bytes[1], 0, 0])
@@ -66,7 +66,7 @@ mod tests {
 
         for (mv, vid) in test_values {
             let converted_back = vid_to_mv(vid);
-            assert!((converted_back as i32 - mv as i32).abs() <= 1);
+            assert!((i64::from(converted_back) - i64::from(mv)).abs() <= 1);
         }
     }
 }

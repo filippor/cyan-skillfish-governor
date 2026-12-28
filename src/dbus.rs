@@ -1,6 +1,6 @@
-use crate::app_error::Result;
+use crate::app_error::{AppError, Result};
 use crate::governor::Governor;
-use log::{error, info};
+use log::info;
 use std::sync::Arc;
 use std::sync::Mutex;
 use zbus::blocking::connection::Builder as ConnectionBuilder;
@@ -110,7 +110,7 @@ impl PerformanceModeIface {
             throttling_temp,
             recovery_temp,
         )
-        .map_err(|err| fdo::Error::Failed(err.to_string()))?;
+        .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
         Ok(())
     }
 
@@ -151,7 +151,7 @@ impl PerformanceModeIface {
         })?;
         let current_recovery = gov.temperature_thresholds().1;
         gov.apply_temperature_thresholds_command(value, current_recovery.unwrap_or(0))
-            .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::Failed(err.to_string()))))?;
+            .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs(err.to_string()))))?;
         Ok(())
     }
 
@@ -169,7 +169,7 @@ impl PerformanceModeIface {
         })?;
         let current_throttling = gov.temperature_thresholds().0;
         gov.apply_temperature_thresholds_command(current_throttling.unwrap_or(0), value)
-            .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::Failed(err.to_string()))))
+            .map_err(|err| zbus::Error::FDO(Box::new(fdo::Error::InvalidArgs(err.to_string()))))
     }
 
     #[zbus(property)]
@@ -202,7 +202,7 @@ impl TestModeIface {
             .lock()
             .map_err(|_| fdo::Error::Failed("state lock poisoned".into()))?;
         gov.apply_test_mode_command(frequency, voltage)
-            .map_err(|err| fdo::Error::Failed(err.to_string()))?;
+            .map_err(|err| fdo::Error::InvalidArgs(err.to_string()))?;
         Ok(())
     }
 }
@@ -261,23 +261,22 @@ impl ReadOnlyRangeIface {
     }
 }
 
-/// D-Bus service handler
-pub struct DbusService;
+/// D-Bus service handler. Holds the connection open for as long as it is alive.
+///
+/// zbus drives socket I/O and method dispatch on its own executor threads, so no
+/// parking thread is needed here: keeping `connection` in scope serves all interfaces.
+pub struct DbusService {
+    connection: Option<zbus::blocking::Connection>,
+}
 
 impl DbusService {
-    /// Start the D-Bus service in a background thread
-    pub fn start(state: Arc<Mutex<Governor>>) -> Result<()> {
-        std::thread::spawn(move || {
-            if let Err(e) = Self::run_service(state) {
-                error!("D-Bus service error: {}", e);
-            }
-        });
-
-        info!("D-Bus service thread started");
-        Ok(())
-    }
-
-    fn run_service(state: Arc<Mutex<Governor>>) -> Result<()> {
+    /// Connect to the system bus, own the service name and export the interfaces synchronously.
+    ///
+    /// Startup only returns `Ok` once the service is actually reachable on the bus,
+    /// so connection errors, missing policy permissions and an already-owned name
+    /// are reported to `main` as startup failures instead of being logged from a
+    /// detached thread while the governor keeps running without D-Bus.
+    pub fn start(state: Arc<Mutex<Governor>>) -> Result<Self> {
         let perf_iface = PerformanceModeIface {
             state: state.clone(),
         };
@@ -296,38 +295,48 @@ impl DbusService {
             state: state.clone(),
         };
 
-        let _connection = ConnectionBuilder::system()
-            .map_err(|err| format!("failed to create D-Bus system connection: {err}"))?
+        let connection = ConnectionBuilder::system()
+            .map_err(|err| {
+                AppError::from(format!("failed to create D-Bus system connection: {err}"))
+            })?
             .name(SERVICE_NAME)
-            .map_err(|err| format!("failed to request D-Bus name {SERVICE_NAME}: {err}"))?
+            .map_err(|err| {
+                AppError::from(format!("failed to request D-Bus name {SERVICE_NAME}: {err}"))
+            })?
             .serve_at(OBJECT_PATH, perf_iface)
             .map_err(|err| {
-                format!("failed to export D-Bus object {OBJECT_PATH} ({INTERFACE_NAME}): {err}")
+                AppError::from(format!(
+                    "failed to export D-Bus object {OBJECT_PATH} ({INTERFACE_NAME}): {err}"
+                ))
             })?
             .serve_at(CURRENT_RANGE_OBJECT_PATH, current_range_iface)
             .map_err(|err| {
-                format!(
+                AppError::from(format!(
                     "failed to export D-Bus object {CURRENT_RANGE_OBJECT_PATH} ({RANGE_INTERFACE_NAME}): {err}"
-                )
+                ))
             })?
             .serve_at(ALLOWED_RANGE_OBJECT_PATH, allowed_range_iface)
             .map_err(|err| {
-                format!(
+                AppError::from(format!(
                     "failed to export D-Bus object {ALLOWED_RANGE_OBJECT_PATH} ({RANGE_INTERFACE_NAME}): {err}"
-                )
+                ))
             })?
             .serve_at(INITIAL_RANGE_OBJECT_PATH, initial_range_iface)
             .map_err(|err| {
-                format!(
+                AppError::from(format!(
                     "failed to export D-Bus object {INITIAL_RANGE_OBJECT_PATH} ({RANGE_INTERFACE_NAME}): {err}"
-                )
+                ))
             })?
             .serve_at(OBJECT_PATH, test_iface)
             .map_err(|err| {
-                format!("failed to export D-Bus object {OBJECT_PATH} ({TEST_MODE_INTERFACE_NAME}): {err}")
+                AppError::from(format!(
+                    "failed to export D-Bus object {OBJECT_PATH} ({TEST_MODE_INTERFACE_NAME}): {err}"
+                ))
             })?
             .build()
-            .map_err(|err| format!("failed to finalize D-Bus connection: {err}"))?;
+            .map_err(|err| {
+                AppError::from(format!("failed to finalize D-Bus connection: {err}"))
+            })?;
 
         info!(
             "D-Bus performance mode service ready: {} {} {}",
@@ -361,8 +370,27 @@ impl DbusService {
             );
         }
 
-        loop {
-            std::thread::park();
-        }
+        Ok(Self {
+            connection: Some(connection),
+        })
+    }
+
+    /// Close the bus connection, releasing the bus name and interfaces.
+    ///
+    /// Must run before GPU/overlay cleanup so no D-Bus client can force clocks
+    /// or alter governor state afterwards. Idempotent.
+    pub fn shutdown(&mut self) -> Result<()> {
+        let Some(connection) = self.connection.take() else {
+            return Ok(());
+        };
+        connection
+            .close()
+            .map_err(|err| AppError::from(format!("failed to close D-Bus connection: {err}")))
+    }
+}
+
+impl Drop for DbusService {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }

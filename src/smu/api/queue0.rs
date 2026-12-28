@@ -152,7 +152,7 @@ impl Bc250Smu {
     }
 
     pub fn unforce_gfx_vid(&self) -> Result<()> {
-        self.send_message(0, 0x3C, 0, None, None, None, false)?;
+        self.send_message(0, 0x3C, 0, None, None, None, true)?;
         Ok(())
     }
 
@@ -161,15 +161,7 @@ impl Bc250Smu {
     }
 
     pub fn set_core_enable_mask(&self, mask: u8) -> Result<()> {
-        self.send_message(
-            0,
-            0x2C,
-            mask as u32,
-            None,
-            Some(pack_u32),
-            None,
-            true,
-        )?;
+        self.send_message(0, 0x2C, mask as u32, None, Some(pack_u32), None, true)?;
         Ok(())
     }
 

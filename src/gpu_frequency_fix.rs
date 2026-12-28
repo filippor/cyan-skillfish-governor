@@ -1,7 +1,11 @@
 use crate::bind_overlay::BindOverlay;
 use cyan_skillfish_governor_smu::Bc250Smu;
 use log::trace;
-use std::{fs, io, path::{Path, PathBuf}, sync::Arc};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const PATCHED_FREQ_PATH: &str = "/dev/shm/patched_freq_metrics";
 
@@ -49,7 +53,7 @@ impl GpuFrequencyFix {
         Ok(())
     }
 
-    pub fn shutdown(&self) -> io::Result<()> {
+    pub fn shutdown(&mut self) -> io::Result<()> {
         self.overlay.shutdown()
     }
 }

@@ -1,6 +1,6 @@
 use super::smu_errors::{Result, SmuError};
 use super::transport::{Bc250PciTransport, read_reg_at, write_reg_at};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,9 @@ pub struct Bc250Mailbox {
     rsp_addr: u32,
     arg_addr: u32,
     timeout: u32,
-    lock: Mutex<()>,
+    // No per-mailbox lock: the transport mutex (held for the whole
+    // with_locked_config closure) serializes every queue's register
+    // sequences against each other, which a per-queue lock never did.
 }
 
 impl Bc250Mailbox {
@@ -48,12 +50,10 @@ impl Bc250Mailbox {
             rsp_addr,
             arg_addr,
             timeout,
-            lock: Mutex::new(()),
         }
     }
 
     pub fn send(&self, msg_id: u32, arg: u32, arg_high: Option<u32>) -> Result<SmuStatus> {
-        let _guard = self.lock.lock().unwrap();
         let transport = &self.transport;
 
         transport.with_locked_config(|file| {
@@ -72,7 +72,6 @@ impl Bc250Mailbox {
         arg: u32,
         arg_high: Option<u32>,
     ) -> Result<(SmuStatus, u32)> {
-        let _guard = self.lock.lock().unwrap();
         let transport = &self.transport;
         transport.with_locked_config(|file| {
             write_reg_at(file, self.rsp_addr, 0)?;
@@ -86,15 +85,11 @@ impl Bc250Mailbox {
     }
 
     pub fn read_arg(&self) -> Result<u32> {
-        let _guard = self.lock.lock().unwrap();
-        let transport = &self.transport;
-        transport.read_smu_reg(self.arg_addr)
+        self.transport.read_smu_reg(self.arg_addr)
     }
 
     pub fn read_arg_high(&self) -> Result<u32> {
-        let _guard = self.lock.lock().unwrap();
-        let transport = &self.transport;
-        transport.read_smu_reg(self.arg_addr + 4)
+        self.transport.read_smu_reg(self.arg_addr + 4)
     }
 }
 

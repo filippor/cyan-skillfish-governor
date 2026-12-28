@@ -2,11 +2,11 @@ use crate::app_error::{AppError, Result};
 use crate::config::{GpuSetMethod, GpuTempRead, GpuUsageMethod};
 use cyan_skillfish_governor_smu::Bc250Smu;
 use libdrm_amdgpu_sys::{AMDGPU::DeviceHandle, PCI::BUS_INFO};
-use log::debug;
-use log::info;
-use log::warn;
+use log::{debug, error, info, warn};
 
-use std::{collections::BTreeMap, fs::File, io::Error as IoError, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fs::File, io::Error as IoError, path::PathBuf, sync::Arc, time::Duration,
+};
 
 #[path = "gpu/kernel_freq_strategy.rs"]
 mod kernel_freq_strategy;
@@ -110,7 +110,13 @@ impl Gpu {
 
         let freq_strategy: Box<dyn FreqStrategy + Send> = match gpu_set_method {
             GpuSetMethod::Smu => Box::new(SmuFreqStrategy {
-                smu: smu.as_ref().expect("smu present for Smu set method").clone(),
+                smu: smu
+                    .as_ref()
+                    .expect("smu present for Smu set method")
+                    .clone(),
+                // Both were unforced above before this strategy existed.
+                freq_unforced: true,
+                vid_unforced: true,
             }),
             GpuSetMethod::Kernel => {
                 Box::new(KernelFreqStrategy::new(location.get_drm_render_path()?)?)
@@ -294,10 +300,49 @@ fn init_device_handle(render_path: PathBuf) -> Result<DeviceHandle> {
 }
 struct SmuFreqStrategy {
     smu: Arc<Bc250Smu>,
+    freq_unforced: bool,
+    vid_unforced: bool,
+}
+
+/// Release a forced (clock, voltage) pair back to SMU automatic control.
+///
+/// Order matters: the clock is unforced first, and voltage is only unforced once
+/// the clock is known to be automatic. If clock unforce fails, voltage stays
+/// forced so the still-forced clock never runs on a floating automatic VID.
+/// State flags make the call idempotent and let retries resume the failed step.
+fn unforce_pair(
+    freq_unforced: &mut bool,
+    vid_unforced: &mut bool,
+    mut unforce_freq: impl FnMut() -> Result<()>,
+    mut unforce_vid: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if !*freq_unforced {
+        unforce_freq().map_err(|err| {
+            AppError::from(format!(
+                "failed to unforce GPU frequency ({err}); GPU voltage kept forced so the forced clock keeps a matching voltage"
+            ))
+        })?;
+        *freq_unforced = true;
+    }
+
+    if !*vid_unforced {
+        unforce_vid().map_err(|err| {
+            AppError::from(format!(
+                "failed to unforce GPU voltage ({err}); GPU frequency is unfixed but voltage remains forced"
+            ))
+        })?;
+        *vid_unforced = true;
+    }
+
+    Ok(())
 }
 
 impl FreqStrategy for SmuFreqStrategy {
     fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()> {
+        // Mark possibly-forced before sending either command so a partial
+        // failure still triggers unforce on shutdown.
+        self.freq_unforced = false;
+        self.vid_unforced = false;
         self.smu.force_gfx_vid(vol)?;
         self.smu.force_gfx_freq(freq)?;
         debug!("SMU set frequency to {} MHz with voltage {} mV", freq, vol);
@@ -309,9 +354,20 @@ impl FreqStrategy for SmuFreqStrategy {
     }
 
     fn shutdown(&mut self) -> Result<()> {
-        let _ = self.smu.unforce_gfx_freq();
-        let _ = self.smu.unforce_gfx_vid();
-        Ok(())
+        unforce_pair(
+            &mut self.freq_unforced,
+            &mut self.vid_unforced,
+            || self.smu.unforce_gfx_freq().map_err(AppError::from),
+            || self.smu.unforce_gfx_vid().map_err(AppError::from),
+        )
+    }
+}
+
+impl Drop for SmuFreqStrategy {
+    fn drop(&mut self) {
+        if let Err(err) = self.shutdown() {
+            error!("GPU frequency/voltage unforce failed during drop cleanup: {err}");
+        }
     }
 }
 
@@ -368,8 +424,129 @@ impl UsageStrategy for BusyFlagUsageStrategy {
 
 #[cfg(test)]
 mod tests {
-    use super::voltage_for_freq;
+    use super::{AppError, Result, unforce_pair, voltage_for_freq};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn unforce_pair_unfroces_clock_then_voltage_and_is_idempotent() {
+        let calls = RefCell::new(Vec::new());
+        let (mut freq_unforced, mut vid_unforced) = (false, false);
+
+        unforce_pair(
+            &mut freq_unforced,
+            &mut vid_unforced,
+            || {
+                calls.borrow_mut().push("freq");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&*calls.borrow(), &["freq", "vid"]);
+        assert!(freq_unforced && vid_unforced);
+
+        // Second shutdown (or drop backstop) must not send more SMU commands.
+        unforce_pair(
+            &mut freq_unforced,
+            &mut vid_unforced,
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected freq");
+                Ok(())
+            },
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(&*calls.borrow(), &["freq", "vid"]);
+    }
+
+    #[test]
+    fn unforce_pair_keeps_voltage_forced_when_clock_unforce_fails() {
+        let calls = RefCell::new(Vec::new());
+        let (mut freq_unforced, mut vid_unforced) = (false, false);
+
+        let err = unforce_pair(
+            &mut freq_unforced,
+            &mut vid_unforced,
+            || {
+                calls.borrow_mut().push("freq");
+                Err(AppError::from("clock rejected"))
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            &*calls.borrow(),
+            &["freq"],
+            "voltage unforce must not run on a forced clock"
+        );
+        assert!(!freq_unforced && !vid_unforced);
+        assert!(err.to_string().contains("clock rejected"));
+        assert!(err.to_string().contains("voltage kept forced"));
+
+        // Retry only needs to redo the failed clock unforce, then release voltage.
+        unforce_pair(
+            &mut freq_unforced,
+            &mut vid_unforced,
+            || {
+                calls.borrow_mut().push("freq");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(&*calls.borrow(), &["freq", "freq", "vid"]);
+    }
+
+    #[test]
+    fn unforce_pair_reports_voltage_failure_after_clock_released_and_can_retry() {
+        let mut vid_attempts = 0;
+        let (mut freq_unforced, mut vid_unforced) = (false, false);
+
+        let err = unforce_pair(
+            &mut freq_unforced,
+            &mut vid_unforced,
+            || Ok(()),
+            || {
+                vid_attempts += 1;
+                Err(AppError::from("vid busy"))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(vid_attempts, 1);
+        assert!(freq_unforced && !vid_unforced);
+        assert!(err.to_string().contains("vid busy"));
+        assert!(err.to_string().contains("voltage remains forced"));
+
+        // Frequency unforce is skipped on retry; only voltage is retried.
+        unforce_pair(
+            &mut freq_unforced,
+            &mut vid_unforced,
+            || -> Result<()> { Err(AppError::from("must not unforce freq again")) },
+            || {
+                vid_attempts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(vid_attempts, 2);
+        assert!(freq_unforced && vid_unforced);
+    }
 
     #[test]
     fn voltage_for_freq_interpolates_between_safe_points() {
