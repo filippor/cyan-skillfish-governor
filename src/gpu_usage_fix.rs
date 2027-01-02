@@ -53,13 +53,15 @@ fn parse_metrics_header(header: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Convert a percent load (0..=100, as passed by the governor) to the
-/// `average_gfx_activity` u16. Non-finite input becomes 0 rather than
+/// `average_gfx_activity` u16. The kernel reports this field in centi-percent
+/// (10000 = 100.00% full load, verified against `gpu_busy_percent` on BC250),
+/// so scale the percentage by 100. Non-finite input becomes 0 rather than
 /// propagating NaN into the metrics table.
 fn percent_to_u16(percent: f32) -> u16 {
     if !percent.is_finite() {
         return 0;
     }
-    percent.clamp(0.0, 100.0).round() as u16
+    (percent * 100.0).clamp(0.0, 10_000.0).round() as u16
 }
 
 impl GpuUsageFix {
@@ -212,9 +214,9 @@ mod tests {
     #[test]
     fn percent_conversion_clamps_to_abi_range() {
         assert_eq!(percent_to_u16(0.0), 0);
-        assert_eq!(percent_to_u16(50.4), 50);
-        assert_eq!(percent_to_u16(99.6), 100);
-        assert_eq!(percent_to_u16(10_000.0), 100);
+        assert_eq!(percent_to_u16(50.4), 5040);
+        assert_eq!(percent_to_u16(99.6), 9960);
+        assert_eq!(percent_to_u16(10_000.0), 10_000);
         assert_eq!(percent_to_u16(-3.0), 0);
         assert_eq!(percent_to_u16(f32::NAN), 0);
         assert_eq!(percent_to_u16(f32::INFINITY), 0);
