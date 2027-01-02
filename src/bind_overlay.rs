@@ -17,7 +17,7 @@ pub struct BindOverlay {
 
 impl BindOverlay {
     pub fn create(temp_path: &str, target: &str, initial_content: &[u8]) -> io::Result<Self> {
-        Self::unmount_stale(target);
+        Self::unmount_stale(target)?;
 
         trace!("Creating bind overlay: {temp_path}");
         let _ = fs::remove_file(temp_path);
@@ -73,9 +73,17 @@ impl BindOverlay {
         })
     }
 
-    pub fn unmount_stale(target: &str) {
+    /// Unmount a bind overlay left behind by a crashed predecessor, if any.
+    ///
+    /// A mount-table check keeps a clean startup from calling `umount` on a
+    /// normal sysfs file, while a real unmount failure is reported instead of
+    /// silently stacking a second mount on top of the stale one.
+    pub fn unmount_stale(target: &str) -> io::Result<()> {
+        if !is_mounted(target)? {
+            return Ok(());
+        }
         trace!("Unmounting stale bind: {target}");
-        let _ = umount_bind(target);
+        umount_bind(target)
     }
 
     pub fn replace(&mut self, content: &[u8]) -> io::Result<()> {
@@ -187,6 +195,24 @@ fn command_failed(cmd: &str, status: ExitStatus, stderr: &[u8]) -> String {
     }
 }
 
+fn is_mounted(target: &str) -> io::Result<bool> {
+    let mounts = fs::read_to_string("/proc/mounts")?;
+    Ok(mounts
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(target)))
+}
+
 fn with_context(error: io::Error, context: String) -> io::Error {
     io::Error::new(error.kind(), format!("{context}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_mounted;
+
+    #[test]
+    fn mount_table_detects_actual_mounts() {
+        assert!(is_mounted("/").unwrap());
+        assert!(!is_mounted("/nonexistent/cyan-skillfish-governor-mount-target").unwrap());
+    }
 }

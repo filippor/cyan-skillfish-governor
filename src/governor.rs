@@ -437,7 +437,7 @@ fn next_thermal_limit(
         None => temp <= throttling_temp,
     };
     if temp > throttling_temp {
-        if max_freq > *range.start() + params.significant_change {
+        if max_freq > range.start().saturating_add(params.significant_change) {
             max_freq - params.significant_change
         } else {
             thermal_limit
@@ -769,6 +769,14 @@ mod tests {
         let p = sample_params();
 
         assert_eq!(next_thermal_limit(310, 300..=1000, 86, &p), 310);
+    }
+
+    #[test]
+    fn thermal_limit_does_not_overflow_with_huge_significant_change() {
+        let mut p = sample_params();
+        p.significant_change = u32::MAX;
+
+        assert_eq!(next_thermal_limit(1200, 300..=1000, 86, &p), 1200);
     }
 
     #[test]
