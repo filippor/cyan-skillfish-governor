@@ -27,6 +27,7 @@ pub struct MemoryFabricProfile {
     upper_utilization: f64,
     capacities: [ProfileCapacity; 3],
     current_profile: Option<u32>,
+    profile_change_pending: Option<(u32, Instant)>,
     effective_utilization_ema: ExponentialMovingAverage,
     memory_bandwidth: Option<MemoryBandwidth>,
     memory_fabric_strategy: Box<dyn MemoryFabricStrategy + Send>,}
@@ -51,6 +52,7 @@ impl MemoryFabricProfile {
                 core_bandwidth: core_bandwidth * GIB,
             }),
             current_profile: None,
+            profile_change_pending: None,
             effective_utilization_ema: ExponentialMovingAverage::new(UTILIZATION_EMA_HALF_LIFE),
             memory_bandwidth: None,
             memory_fabric_strategy: Box::new(MemoryFabricSmuStrategy::new()?),
@@ -135,10 +137,22 @@ impl MemoryFabricProfile {
         };
 
         if self.current_profile == Some(selected) {
-            None
-        } else {
-            self.current_profile = Some(selected);
-            Some(selected)
+            self.profile_change_pending = None;
+            return None;
+        }
+
+        let now = Instant::now();
+        match self.profile_change_pending {
+            Some((pending, since)) if pending == selected && candidate_dwell_elapsed(since, now) => {
+                self.profile_change_pending = None;
+                self.current_profile = Some(selected);
+                Some(selected)
+            }
+            Some((pending, _)) if pending == selected => None,
+            _ => {
+                self.profile_change_pending = Some((selected, now));
+                None
+            }
         }
     }
 }
@@ -333,6 +347,10 @@ fn max_core_bandwidth(previous: &[u64], current: &[u64], elapsed: Duration) -> O
         .reduce(f64::max)
 }
 
+fn candidate_dwell_elapsed(pending_since: Instant, now: Instant) -> bool {
+    now.duration_since(pending_since) >= Duration::from_secs(5)
+}
+
 fn bandwidth_utilization(bandwidth: f64, bandwidth_scale: f64) -> f64 {
     (bandwidth / bandwidth_scale).clamp(0.0, 1.0)
 }
@@ -340,8 +358,8 @@ fn bandwidth_utilization(bandwidth: f64, bandwidth_scale: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExponentialMovingAverage, GIB, MemoryFabricProfile, bandwidth_utilization, dram_bandwidth,
-        max_core_bandwidth, parse_cpu_list,
+        ExponentialMovingAverage, GIB, MemoryFabricProfile, bandwidth_utilization,
+        candidate_dwell_elapsed, dram_bandwidth, max_core_bandwidth, parse_cpu_list,
     };
     use std::time::{Duration, Instant};
 
@@ -422,6 +440,13 @@ mod tests {
         
     }
     }
+    #[test]
+    fn profile_candidate_must_remain_stable_for_five_seconds() {
+        let now = Instant::now();
+        assert!(!candidate_dwell_elapsed(now, now + Duration::from_secs(4)));
+        assert!(candidate_dwell_elapsed(now, now + Duration::from_secs(5)));
+    }
+
     #[test]
     fn hysteresis_prevents_flapping_at_both_profile_two_boundaries() {
         if let Ok(mut profile) =
