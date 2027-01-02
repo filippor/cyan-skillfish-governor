@@ -55,6 +55,10 @@ impl KernelFreqStrategy {
     }
 }
 
+fn od_reset_commands() -> [&'static str; 2] {
+    ["r", "c"]
+}
+
 impl FreqStrategy for KernelFreqStrategy {
     fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()> {
         let cmd = format!("vc 0 {freq} {vol}");
@@ -84,24 +88,17 @@ impl FreqStrategy for KernelFreqStrategy {
         // active after the governor exits ("r" = reset to defaults in
         // pp_od_clk_voltage). On BC250 the reset must be followed by "c" to
         // commit it; "r" alone only stages the reset.
-        self.pp_file.write_all("r".as_bytes()).map_err(|error| {
-            IoError::new(
-                error.kind(),
-                format!(
-                    "failed to reset pp_od_clk_voltage at '{}': {error}",
-                    self.pp_od_clk_voltage_path.display()
-                ),
-            )
-        })?;
-        self.pp_file.write_all("c".as_bytes()).map_err(|error| {
-            IoError::new(
-                error.kind(),
-                format!(
-                    "failed to commit pp_od_clk_voltage reset at '{}': {error}",
-                    self.pp_od_clk_voltage_path.display()
-                ),
-            )
-        })?;
+        for command in od_reset_commands() {
+            self.pp_file.write_all(command.as_bytes()).map_err(|error| {
+                IoError::new(
+                    error.kind(),
+                    format!(
+                        "failed to write OD reset command '{command}' to '{}': {error}",
+                        self.pp_od_clk_voltage_path.display()
+                    ),
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -217,5 +214,15 @@ impl FreqStrategy for KernelFreqStrategy {
 
                 acc
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::od_reset_commands;
+
+    #[test]
+    fn kernel_shutdown_reset_is_reset_then_commit() {
+        assert_eq!(od_reset_commands(), ["r", "c"]);
     }
 }
