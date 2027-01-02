@@ -23,6 +23,7 @@ pub struct Governor {
     startup_initial_range: RangeInclusive<u32>,
     performance_mode: bool,
     test_mode: bool,
+    consecutive_busy_samples: u32,
     target_cycle_interval: Duration,
 }
 
@@ -58,17 +59,29 @@ impl Governor {
             startup_initial_range,
             performance_mode: false,
             test_mode: false,
+            consecutive_busy_samples: 0,
             target_cycle_interval,
         })
     }
 
     pub fn run_iteration(&mut self) -> Result<()> {
-        let (average_load, burst_length) = if !self.performance_mode || self.gpu_usage_fix.is_some()
-        {
-            self.gpu.poll_and_get_load()?
+        let (average_load, strategy_burst_length) =
+            if !self.performance_mode || self.gpu_usage_fix.is_some() {
+                self.gpu.poll_and_get_load()?
+            } else {
+                (1.0, 0)
+            };
+
+        // Busy-flag usage reports consecutive busy micro-samples directly;
+        // kernel/process usage return 0. Track consecutive high-load control
+        // iterations here so `timing.burst-samples` works with every usage
+        // method, not just busy-flag.
+        if !self.test_mode && average_load > self.params.up_thresh {
+            self.consecutive_busy_samples = self.consecutive_busy_samples.saturating_add(1).min(64);
         } else {
-            (1.0, 0)
-        };
+            self.consecutive_busy_samples = 0;
+        }
+        let burst_length = strategy_burst_length.max(self.consecutive_busy_samples);
 
         if self.gpu_usage_fix.is_some() || self.gpu_frequency_fix.is_some() {
             self.usage_fix_cycle += 1;
@@ -167,7 +180,7 @@ impl Governor {
         );
         self.performance_mode = true;
         self.test_mode = false;
-        self.requested_range = *self.startup_initial_range.start()..=frequency;
+        self.requested_range = (*self.startup_initial_range.start()).min(frequency)..=frequency;
         Ok(())
     }
 
@@ -180,11 +193,25 @@ impl Governor {
         throttling_temp: u32,
         recovery_temp: u32,
     ) -> Result<()> {
-        self.apply_range_command(min_freq, max_freq)?;
-        self.apply_load_target_command(load_min, load_max)?;
-        self.apply_temperature_thresholds_command(throttling_temp, recovery_temp)?;
-
-        Ok(())
+        // Apply atomically: a bad load target or temperature must not leave a
+        // partially-updated range behind.
+        let saved_params = self.params.clone();
+        let saved_range = self.requested_range.clone();
+        let saved_perf_mode = self.performance_mode;
+        let saved_test_mode = self.test_mode;
+        let result = self
+            .apply_range_command(min_freq, max_freq)
+            .and_then(|()| self.apply_load_target_command(load_min, load_max))
+            .and_then(|()| {
+                self.apply_temperature_thresholds_command(throttling_temp, recovery_temp)
+            });
+        if result.is_err() {
+            self.params = saved_params;
+            self.requested_range = saved_range;
+            self.performance_mode = saved_perf_mode;
+            self.test_mode = saved_test_mode;
+        }
+        result
     }
 
     pub fn apply_range_command(&mut self, min: u32, max: u32) -> Result<()> {
@@ -231,7 +258,10 @@ impl Governor {
                     ma
                 );
                 self.performance_mode = false;
-                self.requested_range = *self.startup_initial_range.start()..=ma;
+                // If the initial lower bound exceeds `ma`, lower it so the
+                // resulting range stays valid instead of inverted.
+                let min = (*self.startup_initial_range.start()).min(ma);
+                self.requested_range = min..=ma;
                 info!(
                     "Updated range : {}..={}",
                     self.requested_range.start(),
@@ -244,7 +274,9 @@ impl Governor {
                     mi
                 );
                 self.performance_mode = false;
-                self.requested_range = mi..=*self.startup_initial_range.end();
+                // Likewise keep the upper bound at or above `mi`.
+                let max = (*self.startup_initial_range.end()).max(mi);
+                self.requested_range = mi..=max;
                 info!(
                     "Updated range : {}..={}",
                     self.requested_range.start(),
@@ -337,6 +369,24 @@ impl Governor {
     }
 
     pub fn apply_test_mode_command(&mut self, frequency: u32, voltage: u32) -> Result<()> {
+        if !self.params.allowed_frequency_range.contains(&frequency)
+            || frequency < self.gpu.min_freq
+            || frequency > self.gpu.max_freq
+        {
+            return Err(format!(
+                "test mode frequency {} outside allowed range {}..={} MHz",
+                frequency, self.gpu.min_freq, self.gpu.max_freq
+            )
+            .into());
+        }
+        let (min_vol, max_vol) = self.gpu.safe_voltage_bounds();
+        if !(min_vol..=max_vol).contains(&voltage) {
+            return Err(format!(
+                "test mode voltage {} outside safe voltage range {}..={} mV",
+                voltage, min_vol, max_vol
+            )
+            .into());
+        }
         self.gpu.change_freq_vol(frequency, voltage)?;
         self.test_mode = true;
         self.curr_freq = 0; // Force update when test disabled
@@ -524,9 +574,22 @@ fn compute_frequency_decision(inputs: FrequencyDecisionInputs) -> (u32, i16, boo
 #[cfg(test)]
 mod tests {
     use super::{
-        FrequencyDecisionInputs, UP_EVENTS, compute_frequency_decision, next_thermal_limit,
+        FrequencyDecisionInputs, Governor, UP_EVENTS, compute_frequency_decision, next_thermal_limit,
     };
     use crate::config::{GovernorParams, TemperatureConfig};
+    use crate::gpu::test_support::{StubState, stub_gpu};
+    use std::sync::{Arc, Mutex};
+
+    fn governor_with_stub() -> (Governor, Arc<Mutex<StubState>>) {
+        let (gpu, state) = stub_gpu(StubState {
+            freq: 500,
+            temp: 60,
+            load: 0.5,
+            ..Default::default()
+        });
+        let governor = Governor::new(sample_params(), gpu, None, None).unwrap();
+        (governor, state)
+    }
 
     fn sample_params() -> GovernorParams {
         GovernorParams {
@@ -546,6 +609,91 @@ mod tests {
             down_events: 10,
             adjustment_interval: std::time::Duration::from_micros(20_000),
         }
+    }
+
+    #[test]
+    fn range_wildcards_never_produce_an_inverted_range() {
+        let (mut gov, _) = governor_with_stub();
+        // Initial range is 400..=1000, allowed is 300..=1200.
+        gov.apply_range_command(0, 350).unwrap();
+        assert!(gov.current_range().0 <= gov.current_range().1);
+        assert_eq!(gov.current_range().1, 350);
+
+        gov.apply_range_command(0, 1200).unwrap();
+        assert_eq!(gov.current_range(), (400, 1200));
+
+        gov.apply_range_command(1100, 0).unwrap();
+        assert!(gov.current_range().0 <= gov.current_range().1);
+        assert_eq!(gov.current_range().0, 1100);
+
+        gov.apply_range_command(0, 0).unwrap();
+        assert_eq!(gov.current_range(), (400, 1000));
+    }
+
+    #[test]
+    fn fixed_frequency_below_initial_start_does_not_invert_range() {
+        let (mut gov, _) = governor_with_stub();
+        gov.apply_fixed_frequency_command(350).unwrap();
+        assert!(gov.performance_mode_enabled());
+        assert!(gov.current_range().0 <= gov.current_range().1);
+        assert_eq!(gov.current_range().1, 350);
+    }
+
+    #[test]
+    fn apply_parameters_is_atomic_when_a_later_argument_is_invalid() {
+        let (mut gov, _) = governor_with_stub();
+        let before = (
+            gov.current_range(),
+            gov.load_target(),
+            gov.temperature_thresholds(),
+        );
+        assert!(gov
+            .apply_parameters_command(500, 900, 0.9, 0.1, 85, 80)
+            .is_err());
+        assert_eq!(
+            (
+                gov.current_range(),
+                gov.load_target(),
+                gov.temperature_thresholds(),
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn test_mode_rejects_frequency_and_voltage_outside_safe_bounds() {
+        let (mut gov, state) = governor_with_stub();
+        assert!(gov.apply_test_mode_command(200, 700).is_err());
+        assert!(gov.apply_test_mode_command(2000, 700).is_err());
+        assert!(gov.apply_test_mode_command(1000, 2000).is_err());
+        assert!(state.lock().unwrap().changes.is_empty());
+        gov.apply_test_mode_command(1000, 900).unwrap();
+        assert_eq!(state.lock().unwrap().changes.last(), Some(&(1000, 900)));
+    }
+
+    #[test]
+    fn burst_samples_triggers_burst_for_any_usage_method() {
+        let mut p = sample_params();
+        p.burst_samples = Some(3);
+        p.burst_freq_step = 50;
+        p.freq_step = 10;
+        p.up_thresh = 0.6;
+        p.down_thresh = 0.45;
+        let (gpu, state) = stub_gpu(StubState {
+            freq: 500,
+            temp: 60,
+            load: 0.9,
+            burst_length: 0, // kernel / process usage strategies report 0
+            ..Default::default()
+        });
+        let mut gov = Governor::new(p, gpu, None, None).unwrap();
+        // First iteration applies the minimum target; then sustained high load
+        // for 3 consecutive control iterations must enter burst mode.
+        for _ in 0..5 {
+            gov.run_iteration().unwrap();
+        }
+        let changes = &state.lock().unwrap().changes;
+        assert!(changes.iter().any(|&(f, _)| f > 400 + 50), "expected burst step, got {changes:?}");
     }
 
     #[test]

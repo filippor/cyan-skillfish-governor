@@ -122,6 +122,7 @@ pub struct FrequencyRangeConfig {
     pub max: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct GovernorParams {
     pub burst_freq_step: u32,
     pub freq_step: u32,

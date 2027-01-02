@@ -162,6 +162,13 @@ impl Gpu {
         self.location.get_sysfs_path()
     }
 
+    pub fn safe_voltage_bounds(&self) -> (u32, u32) {
+        let mut voltages = self.safe_points.values().copied();
+        let min = voltages.next().unwrap_or(0);
+        let max = voltages.last().unwrap_or(min);
+        (min, max)
+    }
+
     pub fn smu(&self) -> Option<Arc<Bc250Smu>> {
         self.smu.clone()
     }
@@ -420,6 +427,94 @@ impl UsageStrategy for BusyFlagUsageStrategy {
         let average_load = (self.samples.count_ones() as f32) / 64.0;
         let burst_length = (!self.samples).trailing_zeros();
         Ok((average_load, burst_length))
+    }
+}
+
+/// Hardware-free GPU double for unit-testing the governor state machine.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default, Debug)]
+    pub(crate) struct StubState {
+        pub(crate) freq: u32,
+        pub(crate) temp: u32,
+        pub(crate) load: f32,
+        pub(crate) burst_length: u32,
+        pub(crate) changes: Vec<(u32, u32)>,
+        pub(crate) shutdown_calls: usize,
+    }
+
+    struct StubFreq {
+        state: Arc<Mutex<StubState>>,
+    }
+    impl FreqStrategy for StubFreq {
+        fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
+            s.freq = freq;
+            s.changes.push((freq, vol));
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            self.state.lock().unwrap().shutdown_calls += 1;
+            Ok(())
+        }
+        fn get_freq(&self) -> Result<u32> {
+            Ok(self.state.lock().unwrap().freq)
+        }
+        fn clamp_safe_points(&self, safe_points: BTreeMap<u32, u32>) -> Result<BTreeMap<u32, u32>> {
+            Ok(safe_points)
+        }
+    }
+
+    struct StubUsage {
+        state: Arc<Mutex<StubState>>,
+    }
+    impl UsageStrategy for StubUsage {
+        fn poll_and_get_load(&mut self) -> Result<(f32, u32)> {
+            let s = self.state.lock().unwrap();
+            Ok((s.load, s.burst_length))
+        }
+    }
+
+    struct StubTemp {
+        state: Arc<Mutex<StubState>>,
+    }
+    impl TempStrategy for StubTemp {
+        fn read_temperature(&mut self) -> Result<u32> {
+            Ok(self.state.lock().unwrap().temp)
+        }
+    }
+
+    pub(crate) fn stub_gpu(initial_state: StubState) -> (Gpu, Arc<Mutex<StubState>>) {
+        let state = Arc::new(Mutex::new(initial_state));
+        let mut safe_points = BTreeMap::new();
+        safe_points.insert(300, 700);
+        safe_points.insert(1200, 1085);
+        let gpu = Gpu {
+            temp_strategy: Box::new(StubTemp {
+                state: state.clone(),
+            }),
+            min_freq: 300,
+            max_freq: 1200,
+            freq_strategy: Box::new(StubFreq {
+                state: state.clone(),
+            }),
+            usage_strategy: Box::new(StubUsage {
+                state: state.clone(),
+            }),
+            safe_points,
+            location: BUS_INFO {
+                domain: 0,
+                bus: 1,
+                dev: 0,
+                func: 0,
+            },
+            smu: None,
+        };
+        (gpu, state)
     }
 }
 
