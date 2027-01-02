@@ -67,8 +67,8 @@ fn main() -> Result<()> {
     
 
     
-    let mut memory_fabric_profile = config.memory_fabric_profile.and_then(|profile| {
-        MemoryFabricProfile::new(
+    let mut memory_fabric_profile = match config.memory_fabric_profile {
+        Some(profile) => Some(MemoryFabricProfile::new(
             profile.lower_utilization,
             profile.upper_utilization,
             profile.capacities.map(|capacity| {
@@ -77,8 +77,10 @@ fn main() -> Result<()> {
                     capacity.core_bandwidth_scale_gib,
                 )
             }),
-        ).ok()
-    });
+            profile.dwell_ms,
+        )?),
+        None => None,
+    };
 
     let gpu_usage_fix = if config.gpu_usage.fix_metrics {
         info!("GPU usage metrics fix enabled");
@@ -131,14 +133,12 @@ fn main() -> Result<()> {
     // When the loop succeeded, any shutdown failure is returned so main exits
     // non-zero instead of reporting a clean exit.
     info!("Shutting down gracefully...");
-    if let Some(memory_fabric_profile) = memory_fabric_profile.as_mut() {
-        if let Err(reset_err) = memory_fabric_profile.reset() {
-            error!("failed to reset memory fabric profile: {reset_err}");
-        }
-    }
-
+    let profile_reset = match memory_fabric_profile.as_mut() {
+        Some(profile) => profile.reset(),
+        None => Ok(()),
+    };
     let shutdown = shutdown_service(dbus_service.as_mut(), &governor);
-    combine_run_and_shutdown(result, shutdown)
+    combine_run_and_shutdown(result, combine_results([profile_reset, shutdown]))
 }
 
 /// Close D-Bus first so no client can re-force clocks or change governor state

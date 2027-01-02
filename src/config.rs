@@ -127,6 +127,7 @@ pub struct FrequencyRangeConfig {
 pub struct MemoryFabricProfileConfig {
     pub lower_utilization: f64,
     pub upper_utilization: f64,
+    pub dwell_ms: u64,
     pub capacities: [MemoryFabricProfileCapacityConfig; 3],
 }
 
@@ -692,6 +693,15 @@ fn parse_memory_fabric_profile_config(config: &Table) -> Option<MemoryFabricProf
     )
     .unwrap()
     .min(upper_utilization);
+    let dwell_ms = parse_integer_in_range_optional(
+        profile,
+        "dwell-ms",
+        "memory-fabric-profile.dwell-ms",
+        0..=60_000,
+        Some(5_000),
+        Some(5_000),
+    )
+    .unwrap() as u64;
     let capacities = [
         parse_memory_fabric_profile_capacity(profile, 1, 4.0, 2.3),
         parse_memory_fabric_profile_capacity(profile, 2, 12.4, 6.1),
@@ -700,6 +710,7 @@ fn parse_memory_fabric_profile_config(config: &Table) -> Option<MemoryFabricProf
     Some(MemoryFabricProfileConfig {
         lower_utilization,
         upper_utilization,
+        dwell_ms,
         capacities,
     })
 }
@@ -879,6 +890,7 @@ mod tests {
             enabled = true
             lower-utilization = 0.55
             upper-utilization = 0.75
+            dwell-ms = 3000
             profile-1-bandwidth-scale-gib = 4.1
             profile-1-core-bandwidth-scale-gib = 2.4
             profile-2-bandwidth-scale-gib = 12.5
@@ -891,6 +903,7 @@ mod tests {
 
         assert_eq!(profile.lower_utilization, 0.55);
         assert_eq!(profile.upper_utilization, 0.75);
+        assert_eq!(profile.dwell_ms, 3_000);
         assert_eq!(profile.capacities[0].bandwidth_scale_gib, 4.1);
         assert_eq!(profile.capacities[0].core_bandwidth_scale_gib, 2.4);
         assert_eq!(profile.capacities[1].bandwidth_scale_gib, 12.5);
@@ -911,6 +924,7 @@ mod tests {
 
         assert_eq!(profile.lower_utilization, 0.60);
         assert_eq!(profile.upper_utilization, 0.70);
+        assert_eq!(profile.dwell_ms, 5_000);
         assert_eq!(profile.capacities[0].bandwidth_scale_gib, 4.0);
         assert_eq!(profile.capacities[0].core_bandwidth_scale_gib, 2.3);
         assert_eq!(profile.capacities[1].bandwidth_scale_gib, 12.4);

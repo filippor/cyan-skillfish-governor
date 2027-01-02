@@ -23,6 +23,8 @@ enabled = true
 # A +/-0.05 utilization hysteresis reduces profile flapping.
 lower-utilization = 0.50
 upper-utilization = 0.72
+# A candidate must persist for this duration and at least three samples.
+dwell-ms = 5000
 # Measured CPU DRAM-read capacities for each profile. Recalibrate these values
 # with the memory_profile_capacity example when hardware or firmware changes.
 profile-1-bandwidth-scale-gib = 4.0
