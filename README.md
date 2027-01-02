@@ -210,7 +210,7 @@ Top-level keys:
   - `profile-1-bandwidth-scale-gib` / `profile-1-core-bandwidth-scale-gib` (GiB/s, defaults: `4.0` / `2.3`): aggregate and maximum per-core DRAM bandwidth represented by utilization `1.0` while profile `1` is active.
   - `profile-2-bandwidth-scale-gib` / `profile-2-core-bandwidth-scale-gib` (GiB/s, defaults: `12.4` / `6.1`): profile `2` capacities.
   - `profile-3-bandwidth-scale-gib` / `profile-3-core-bandwidth-scale-gib` (GiB/s, defaults: `18.1` / `4.4`): profile `3` capacities. The non-monotonic per-core defaults reflect measured BC-250 behavior.
-    - Experimental: the underlying SMU queue 3 message `0x1E` is not fully understood and may cause a hardware reset. It is disabled in the example configuration.
+    - Experimental: SMU queue 3 messages use direct PCI config access at offset `0xB8`, which the kernel identifies as kernel-exclusive. Profile writes have caused a board hang requiring reboot. Keep this disabled until a kernel-supported interface is available.
   - `lower-utilization` (fraction, default: `0.60`): boundary between profiles `1` and `2`.
   - `upper-utilization` (fraction, default: `0.70`): boundary between profiles `2` and `3`.
   - `dwell-ms` (integer, default: `5000`, range: `0..=60000`): minimum time a candidate profile must remain selected before applying it. A transition also requires three consecutive samples, a two-second minimum profile dwell, and a five-second post-write cooldown. Profile changes are adjacent only (`1↔2↔3`), never direct `1↔3`.

@@ -934,6 +934,14 @@ mod tests {
     }
 
     #[test]
+    fn shipped_default_config_keeps_memory_fabric_profiles_disabled() {
+        let cfg = Config::new(Ok(include_str!("../default-config.toml").to_string()))
+            .expect("default config should parse");
+
+        assert!(cfg.memory_fabric_profile.is_none());
+    }
+
+    #[test]
     fn parses_explicit_nested_config_values() {
         let cfg = parse_config(
             r#"

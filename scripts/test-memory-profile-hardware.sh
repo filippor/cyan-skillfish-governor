@@ -26,6 +26,11 @@ fi
 if [[ "$MODE" == "control" ]]; then
     ENABLED=false
 else
+    if [[ "${ALLOW_UNSAFE_MEMORY_PROFILE_TEST:-}" != "1" ]]; then
+        echo "Refusing profile test: queue-3 writes use kernel-exclusive PCI config offset 0xB8." >&2
+        echo "Only override after a kernel-supported profile interface is in use." >&2
+        exit 1
+    fi
     ENABLED=true
 fi
 

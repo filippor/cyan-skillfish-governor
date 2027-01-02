@@ -19,7 +19,7 @@ set-method = "kernel"  # "smu" or "kernel"
 [memory-fabric-profile]
 # Experimental: queue 3 message 0x1E is not fully understood and has caused
 # hardware resets on BC-250 systems. Enable only for controlled testing.
-enabled = true
+enabled = false
 # A +/-0.05 utilization hysteresis reduces profile flapping.
 lower-utilization = 0.50
 upper-utilization = 0.72
