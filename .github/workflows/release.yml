@@ -34,12 +34,6 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y libdrm-dev
 
-    - name: Build release
-      run: cargo build --release --verbose
-
-    - name: Run tests
-      run: cargo test --verbose
-
     - name: Determine version
       id: version
       run: |
@@ -55,6 +49,14 @@ jobs:
       run: |
         VERSION="${{ env.VERSION }}"
         sed -i "0,/^version = /s/^version = .*/version = \"${VERSION#v}\"/" Cargo.toml
+
+    - name: Build release
+      env:
+        CYAN_SKILLFISH_GOVERNOR_VERSION: ${{ env.VERSION }}
+      run: cargo build --release --verbose
+
+    - name: Run tests
+      run: cargo test --verbose
 
     - name: Create release package
       run: |

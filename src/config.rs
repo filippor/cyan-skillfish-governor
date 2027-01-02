@@ -1,6 +1,6 @@
 use crate::app_error::Result;
-use crate::gpu::GPU;
-use log::{info, warn};
+use crate::gpu::Gpu;
+use log::{debug, info, warn};
 use std::ops::RangeInclusive;
 use std::{
     collections::BTreeMap,
@@ -122,6 +122,7 @@ pub struct FrequencyRangeConfig {
     pub max: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct GovernorParams {
     pub burst_freq_step: u32,
     pub freq_step: u32,
@@ -158,23 +159,19 @@ impl Config {
         })
     }
 
-    pub fn to_governor_params(&self, gpu: &GPU) -> GovernorParams {
-        let adjustment_millis = self.timing.adjustment_interval.as_millis() as f32;
+    pub fn to_governor_params(&self, gpu: &Gpu) -> GovernorParams {
         let allowed_frequency_range = gpu.min_freq..=gpu.max_freq;
-        let initial_frequency_range = {
-            let min = self.frequency_range.min.unwrap_or(gpu.min_freq).clamp(
-                *allowed_frequency_range.start(),
-                *allowed_frequency_range.end(),
-            );
-            let max = self.frequency_range.max.unwrap_or(gpu.max_freq).clamp(
-                *allowed_frequency_range.start(),
-                *allowed_frequency_range.end(),
-            );
-            min..=max
-        };
+        let initial_frequency_range = resolve_initial_frequency_range(
+            self.frequency_range.min,
+            self.frequency_range.max,
+            allowed_frequency_range.clone(),
+        );
         let result = GovernorParams {
-            burst_freq_step: (self.timing.ramp_rate_burst * adjustment_millis) as u32,
-            freq_step: (self.timing.ramp_rate * adjustment_millis) as u32,
+            burst_freq_step: freq_step_mhz(
+                self.timing.ramp_rate_burst,
+                self.timing.adjustment_interval,
+            ),
+            freq_step: freq_step_mhz(self.timing.ramp_rate, self.timing.adjustment_interval),
             allowed_frequency_range,
             initial_frequency_range,
             flush_every: self.gpu_usage.flush_every,
@@ -198,6 +195,19 @@ impl Config {
         );
         result
     }
+}
+
+/// Ramp step in MHz for one control iteration.
+///
+/// Computed from fractional milliseconds and rounded (with a minimum of
+/// 1 MHz for any positive rate) so sub-millisecond intervals and small
+/// rates do not silently truncate to a zero step, which would freeze the clock.
+fn freq_step_mhz(rate_mhz_per_ms: f32, interval: Duration) -> u32 {
+    if rate_mhz_per_ms <= 0.0 {
+        return 0;
+    }
+    let step = (f64::from(rate_mhz_per_ms) * interval.as_secs_f64() * 1000.0).round();
+    (step as u32).max(1)
 }
 
 fn parse_timing_config(config: &Table) -> TimingConfig {
@@ -225,22 +235,25 @@ fn parse_timing_config(config: &Table) -> TimingConfig {
     )
     .unwrap() as u64;
 
+    // 0 disables bursting (the ramp-rate warning below tells users to do exactly this).
     let burst_samples = parse_integer_in_range_optional(
         timing,
         "burst-samples",
         "timing.burst-samples",
-        1..=64,
+        0..=64,
         None,
         None,
     )
-    .map(|v| v as u32);
+    .and_then(|v| if v == 0 { None } else { Some(v as u32) });
 
     const I16_MAX: i64 = i16::MAX as i64;
+    // At least 1: 0 would make `status <= -down_events` true at rest and
+    // down-step the clock on every iteration regardless of load.
     let down_events = parse_integer_in_range_optional(
         timing,
         "down-events",
         "timing.down-events",
-        0..=I16_MAX,
+        1..=I16_MAX,
         Some(10),
         Some(10),
     )
@@ -267,7 +280,7 @@ fn parse_timing_config(config: &Table) -> TimingConfig {
     )
     .unwrap() as f32;
 
-    let ramp_rate_burst = if ramp_rate_burst <= ramp_rate {
+    let ramp_rate_burst = if burst_samples.is_some() && ramp_rate_burst <= ramp_rate {
         warn!(
             "timing.ramp-rates.burst must, if bursting is active, be greater than timing.ramp-rates.normal (if you want to turn bursting off, set timing.burst-samples = 0), replaced with the default value of 200 * timing.ramp-rates.normal"
         );
@@ -277,7 +290,7 @@ fn parse_timing_config(config: &Table) -> TimingConfig {
     };
 
     TimingConfig {
-        sampling_interval: Duration::from_micros(sampling_interval.try_into().unwrap()),
+        sampling_interval: Duration::from_micros(u64::from(sampling_interval)),
         adjustment_interval: Duration::from_micros(adjustment_interval),
         ramp_rate,
         ramp_rate_burst,
@@ -309,7 +322,7 @@ fn parse_load_target_config(config: &Table) -> LoadTargetConfig {
         load_threshs,
         "upper",
         "load-target.upper",
-        0.0..1.0,
+        0.0..=1.0,
         Some(0.95),
         Some(0.95),
     )
@@ -319,7 +332,7 @@ fn parse_load_target_config(config: &Table) -> LoadTargetConfig {
         load_threshs,
         "lower",
         "load-target.lower",
-        0.0..1.0,
+        0.0..=1.0,
         Some((up_thresh - 0.15).max(0.0)),
         Some((up_thresh - 0.15).max(0.0)),
     )
@@ -420,8 +433,8 @@ fn validate_safe_points(safe_points: &BTreeMap<u32, u32>) -> Result<()> {
             Err(IoError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "supposedly safe voltage {} mV for {} MHz is higher than \
-                    {voltage} mV for {frequency} MHz",
+                    "supposedly safe voltage {voltage} mV for {frequency} MHz is lower than \
+                    {} mV for {} MHz",
                     highest_pair.0, highest_pair.1,
                 ),
             ))?;
@@ -443,27 +456,28 @@ fn validate_safe_points(safe_points: &BTreeMap<u32, u32>) -> Result<()> {
 fn parse_temperature_config(config: &Table) -> TemperatureConfig {
     let temperature = config.get("temperature").and_then(|t| t.as_table());
 
+    // 0 disables throttling; an invalid value falls back to a safe enabled
+    // default (85), never to disabled thermal protection.
     let throttling_temp = parse_integer_in_range_optional(
         temperature,
         "throttling",
         "temperature.throttling",
-        0..=100,
+        0..=110,
         Some(85),
-        None,
+        Some(85),
     )
-    .map(|v| v as u32);
+    .and_then(|v| if v == 0 { None } else { Some(v as u32) });
 
     let throttling_recovery_temp = throttling_temp.and_then(|max_recovery| {
         let max_allowed = i64::from(max_recovery.saturating_sub(1));
-        parse_integer_in_range_optional(
-            temperature,
-            "throttling_recovery",
-            "temperature.throttling_recovery",
-            1..=max_allowed,
-            None,
-            None,
-        )
-        .map(|v| v as u32)
+        // Accept kebab-case like the other keys, with the historical
+        // underscore spelling kept working.
+        let (key, display) = match temperature.and_then(|t| t.get("throttling-recovery")) {
+            Some(_) => ("throttling-recovery", "temperature.throttling-recovery"),
+            None => ("throttling_recovery", "temperature.throttling_recovery"),
+        };
+        parse_integer_in_range_optional(temperature, key, display, 1..=max_allowed, None, None)
+            .map(|v| v as u32)
     });
 
     TemperatureConfig {
@@ -478,18 +492,19 @@ fn parse_gpu_usage_config(config: &Table) -> GpuUsageConfig {
         .or_else(|| config.get("gpu_usage"))
         .and_then(|t| t.as_table());
 
-    let gpu_metric_fix = gpu_usage
-        .and_then(|t| {
-            t.get("fix-metrics")
-                .or_else(|| t.get("fix-metric"))
-                .or_else(|| t.get("fix_metric"))
-        })
-        .ok_or("is missing")
-        .and_then(|v| v.as_bool().ok_or("must be a boolean true or false"))
-        .unwrap_or_else(|s| {
-            warn!("gpu-usage.fix-metrics {s}, replaced with the default value of true");
+    // Missing is the normal default case (true); only warn on a present
+    // value that is not a boolean.
+    let gpu_metric_fix = match gpu_usage.and_then(|t| {
+        t.get("fix-metrics")
+            .or_else(|| t.get("fix-metric"))
+            .or_else(|| t.get("fix_metric"))
+    }) {
+        Some(value) => value.as_bool().unwrap_or_else(|| {
+            warn!("gpu-usage.fix-metrics must be a boolean true or false, replaced with the default value of true");
             true
-        });
+        }),
+        None => true,
+    };
 
     let gpu_metric_fix_flush_every = parse_integer_in_range_optional(
         gpu_usage,
@@ -580,6 +595,28 @@ fn parse_dbus_config(config: &Table) -> DbusConfig {
     DbusConfig { enabled }
 }
 
+/// Resolve the configured `[frequency-range]` bounds against the hardware range.
+/// Inverted bounds are swapped with a warning rather than producing an empty
+/// range that would break the control loop and D-Bus range properties.
+fn resolve_initial_frequency_range(
+    min: Option<u32>,
+    max: Option<u32>,
+    allowed: RangeInclusive<u32>,
+) -> RangeInclusive<u32> {
+    let (low, high) = (*allowed.start(), *allowed.end());
+    let (mut min, mut max) = (
+        min.unwrap_or(low).clamp(low, high),
+        max.unwrap_or(high).clamp(low, high),
+    );
+    if min > max {
+        warn!(
+            "frequency-range min ({min}) > max ({max}); swapping bounds to {max}..={min}"
+        );
+        std::mem::swap(&mut min, &mut max);
+    }
+    min..=max
+}
+
 fn parse_frequency_range_config(config: &Table) -> FrequencyRangeConfig {
     let freq_range = config
         .get("frequency-range")
@@ -623,19 +660,11 @@ fn integer_value(table: Option<&Table>, key: &str) -> std::result::Result<i64, &
 }
 
 fn number_value(table: Option<&Table>, key: &str) -> std::result::Result<f64, &'static str> {
-    integer_value(table, key)
-        .map(|value| value as f64)
-        .or_else(|_| {
-            table
-                .and_then(|t| t.get(key))
-                .ok_or("is missing")
-                .and_then(|value| {
-                    value
-                        .as_float()
-                        .or_else(|| value.as_integer().map(|integer| integer as f64))
-                        .ok_or("must be a number")
-                })
-        })
+    let value = table.and_then(|t| t.get(key)).ok_or("is missing")?;
+    value
+        .as_float()
+        .or_else(|| value.as_integer().map(|integer| integer as f64))
+        .ok_or("must be a number")
 }
 
 macro_rules! impl_parse_in_range_optional {
@@ -650,8 +679,11 @@ macro_rules! impl_parse_in_range_optional {
         ) -> Option<$type> {
             let is_missing = table.and_then(|t| t.get(key)).is_none();
             if is_missing {
-                warn!(
-                    "{} is missing {}",
+                // Absent optional keys are the normal case (built-in defaults
+                // apply); keep the startup log quiet and reserve warnings for
+                // present-but-invalid values below.
+                debug!(
+                    "{} is missing{}",
                     config_key,
                     missing_value
                         .map(|d| format!(", using default {d}"))
@@ -719,7 +751,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, GpuSetMethod, GpuUsageMethod};
+    use super::{
+        Config, GpuSetMethod, GpuUsageMethod, freq_step_mhz, resolve_initial_frequency_range,
+    };
+    use std::time::Duration;
 
     fn parse_config(text: &str) -> Config {
         Config::new(Ok(text.to_string())).expect("config should parse")
@@ -737,7 +772,7 @@ mod tests {
         assert!((cfg.load_target.down_thresh - 0.80).abs() < f32::EPSILON);
         assert_eq!(cfg.frequency_thresholds.significant_change, 10);
         assert_eq!(cfg.temperature.throttling_temp, Some(85));
-        assert_eq!(cfg.gpu_usage.fix_metrics, true);
+        assert!(cfg.gpu_usage.fix_metrics);
         assert_eq!(cfg.gpu_usage.flush_every, 10);
         assert!(matches!(cfg.gpu_usage.method, GpuUsageMethod::BusyFlag));
         assert!(matches!(cfg.gpu.set_method, GpuSetMethod::Smu));
@@ -801,7 +836,7 @@ mod tests {
         assert!((cfg.load_target.down_thresh - 0.7).abs() < f32::EPSILON);
         assert_eq!(cfg.temperature.throttling_temp, Some(85));
         assert_eq!(cfg.temperature.throttling_recovery_temp, Some(80));
-        assert_eq!(cfg.gpu_usage.fix_metrics, false);
+        assert!(!cfg.gpu_usage.fix_metrics);
         assert_eq!(cfg.gpu_usage.flush_every, 15);
         assert!(matches!(cfg.gpu_usage.method, GpuUsageMethod::Process));
         assert!(matches!(cfg.gpu.set_method, GpuSetMethod::Kernel));
@@ -859,7 +894,7 @@ mod tests {
         };
 
         assert!(err.to_string().contains(
-            "supposedly safe voltage 950 mV for 1000 MHz is higher than 900 mV for 1500 MHz"
+            "supposedly safe voltage 900 mV for 1500 MHz is lower than 950 mV for 1000 MHz"
         ));
     }
 
@@ -911,23 +946,58 @@ mod tests {
     }
 
     #[test]
-    fn parse_optional_integer_disable_when_out_of_range() {
+    fn parse_optional_integer_falls_back_to_safe_default_when_out_of_range() {
+        // An invalid throttling temperature must never silently disable
+        // thermal protection; it falls back to the safe default instead.
         let config_text = r#"
             [temperature]
             throttling = 200
         "#;
         let config = parse_config(config_text);
-        assert_eq!(config.temperature.throttling_temp, None);
-    }
+        assert_eq!(config.temperature.throttling_temp, Some(85));
 
-    #[test]
-    fn parse_optional_integer_clamped_disables_when_negative() {
         let config_text = r#"
             [temperature]
             throttling = -10
         "#;
         let config = parse_config(config_text);
+        assert_eq!(config.temperature.throttling_temp, Some(85));
+    }
+
+    #[test]
+    fn parse_temperature_zero_disables_throttling_and_110_is_accepted() {
+        let config = parse_config("[temperature]\nthrottling = 0\n");
         assert_eq!(config.temperature.throttling_temp, None);
+
+        let config = parse_config("[temperature]\nthrottling = 110\n");
+        assert_eq!(config.temperature.throttling_temp, Some(110));
+    }
+
+    #[test]
+    fn parse_burst_samples_zero_disables_bursting() {
+        let config = parse_config("[timing]\nburst-samples = 0\n");
+        assert_eq!(config.timing.burst_samples, None);
+
+        let config = parse_config("[timing]\nburst-samples = 4\n");
+        assert_eq!(config.timing.burst_samples, Some(4));
+    }
+
+    #[test]
+    fn parse_load_target_accepts_inclusive_bounds() {
+        let config = parse_config("[load-target]\nupper = 1.0\nlower = 0.0\n");
+        assert_eq!(config.load_target.up_thresh, 1.0);
+        assert_eq!(config.load_target.down_thresh, 0.0);
+    }
+
+    #[test]
+    fn freq_step_never_truncates_to_zero_for_positive_rates() {
+        // Sub-millisecond interval and small rate: must still step by >= 1 MHz.
+        assert_eq!(freq_step_mhz(0.4, Duration::from_micros(500)), 1);
+        assert_eq!(freq_step_mhz(0.04, Duration::from_millis(20)), 1);
+        // Normal case: 1 MHz/ms over 20 ms.
+        assert_eq!(freq_step_mhz(1.0, Duration::from_millis(20)), 20);
+        // Zero rate stays zero.
+        assert_eq!(freq_step_mhz(0.0, Duration::from_millis(20)), 0);
     }
 
     #[test]
@@ -943,6 +1013,24 @@ mod tests {
         let config = parse_config(config_text);
         assert_eq!(config.frequency_range.min, None);
         assert_eq!(config.frequency_range.max, None);
+    }
+
+    #[test]
+    fn resolve_initial_frequency_range_swaps_inverted_bounds_and_clamps() {
+        let allowed = 500..=2230;
+        assert_eq!(
+            resolve_initial_frequency_range(Some(1800), Some(900), allowed.clone()),
+            900..=1800
+        );
+        assert_eq!(
+            resolve_initial_frequency_range(Some(100), Some(9000), allowed.clone()),
+            500..=2230
+        );
+        assert_eq!(
+            resolve_initial_frequency_range(Some(1200), None, allowed.clone()),
+            1200..=2230
+        );
+        assert_eq!(resolve_initial_frequency_range(None, None, allowed), 500..=2230);
     }
 
     #[test]
@@ -1000,7 +1088,7 @@ mod tests {
             method = "process"
         "#;
         let config = parse_config(config_text);
-        assert_eq!(config.gpu_usage.fix_metrics, false);
+        assert!(!config.gpu_usage.fix_metrics);
         assert_eq!(config.gpu_usage.flush_every, 7);
         assert!(matches!(config.gpu_usage.method, GpuUsageMethod::Process));
     }

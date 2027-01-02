@@ -83,6 +83,7 @@ impl Bc250Smu {
         self.get_queue(queue)?.read_arg_high()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_message(
         &self,
         queue_id: u8,
@@ -94,20 +95,28 @@ impl Bc250Smu {
         check_status: bool,
     ) -> Result<u32> {
         let packed = pack.map(|f| f(arg)).unwrap_or(arg);
-        let status = self.raw_send(queue_id, msg_id, packed, arg_high)?;
-
-        if check_status && status != SmuStatus::Ok {
-            return Err(SmuError::SmuStatus {
-                status: status as u8,
-                queue: queue_id,
-                msg: msg_id as u8,
-            });
-        }
+        self.guard_queue(queue_id)?;
+        let queue = self.get_queue(queue_id)?;
 
         if let Some(decode_fn) = decode {
-            let value = self.raw_read(queue_id)?;
+            let (status, value) = queue.send_and_read_arg(msg_id, packed, arg_high)?;
+            if check_status && status != SmuStatus::Ok {
+                return Err(SmuError::SmuStatus {
+                    status: status as u8,
+                    queue: queue_id,
+                    msg: msg_id as u8,
+                });
+            }
             Ok(decode_fn(value))
         } else {
+            let status = queue.send(msg_id, packed, arg_high)?;
+            if check_status && status != SmuStatus::Ok {
+                return Err(SmuError::SmuStatus {
+                    status: status as u8,
+                    queue: queue_id,
+                    msg: msg_id as u8,
+                });
+            }
             Ok(status as u32)
         }
     }

@@ -2,11 +2,11 @@ use crate::app_error::{AppError, Result};
 use crate::config::{GpuSetMethod, GpuTempRead, GpuUsageMethod};
 use cyan_skillfish_governor_smu::Bc250Smu;
 use libdrm_amdgpu_sys::{AMDGPU::DeviceHandle, PCI::BUS_INFO};
-use log::debug;
-use log::info;
-use log::warn;
+use log::{debug, error, info, warn};
 
-use std::{collections::BTreeMap, fs::File, io::Error as IoError, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap, fs::File, io::Error as IoError, path::PathBuf, sync::Arc, time::Duration,
+};
 
 #[path = "gpu/kernel_freq_strategy.rs"]
 mod kernel_freq_strategy;
@@ -20,6 +20,8 @@ use process_usage_strategy::ProcessUsageStrategy;
 #[path = "gpu/sysfs_temp_strategy.rs"]
 mod sysfs_temp_strategy;
 use sysfs_temp_strategy::SysfsTempStrategy;
+
+pub const SMU_BDF: &str = "0000:00:00.0";
 
 trait FreqStrategy: Send {
     fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()>;
@@ -60,7 +62,7 @@ impl TempStrategy for DrmTempStrategy {
     }
 }
 
-pub struct GPU {
+pub struct Gpu {
     temp_strategy: Box<dyn TempStrategy + Send>,
     pub min_freq: u32,
     pub max_freq: u32,
@@ -68,16 +70,17 @@ pub struct GPU {
     usage_strategy: Box<dyn UsageStrategy + Send>,
     safe_points: BTreeMap<u32, u32>,
     location: BUS_INFO,
+    smu: Option<Arc<Bc250Smu>>,
 }
 
-impl GPU {
+impl Gpu {
     pub fn new(
         safe_points: BTreeMap<u32, u32>,
         gpu_set_method: GpuSetMethod,
         gpu_usage_method: GpuUsageMethod,
         gpu_temp_read: GpuTempRead,
         sampling_interval: Duration,
-    ) -> Result<GPU> {
+    ) -> Result<Gpu> {
         let location = BUS_INFO {
             domain: 0,
             bus: 1,
@@ -92,8 +95,29 @@ impl GPU {
             gpu_temp_read.as_config_value()
         );
 
+        let smu = match gpu_set_method {
+            GpuSetMethod::Smu => {
+                let smu = Arc::new(Bc250Smu::new(SMU_BDF, true, true, 500)?);
+                smu.check_test_message()?;
+                info!("SMU communication verified");
+                smu.set_gpu_max_temperature(80)?;
+                smu.unforce_gfx_freq()?;
+                smu.unforce_gfx_vid()?;
+                Some(smu)
+            }
+            GpuSetMethod::Kernel => None,
+        };
+
         let freq_strategy: Box<dyn FreqStrategy + Send> = match gpu_set_method {
-            GpuSetMethod::Smu => Box::new(SmuFreqStrategy::new()?),
+            GpuSetMethod::Smu => Box::new(SmuFreqStrategy {
+                smu: smu
+                    .as_ref()
+                    .expect("smu present for Smu set method")
+                    .clone(),
+                // Both were unforced above before this strategy existed.
+                freq_forced: false,
+                vid_forced: false,
+            }),
             GpuSetMethod::Kernel => {
                 Box::new(KernelFreqStrategy::new(location.get_drm_render_path()?)?)
             }
@@ -116,7 +140,8 @@ impl GPU {
             }
         };
 
-        Ok(GPU {
+        Ok(Gpu {
+            smu,
             temp_strategy: init_temp_strategy(gpu_temp_read, &location)?,
             min_freq: *safe_points
                 .first_key_value()
@@ -135,6 +160,17 @@ impl GPU {
 
     pub fn get_sysfs_path(&self) -> PathBuf {
         self.location.get_sysfs_path()
+    }
+
+    pub fn safe_voltage_bounds(&self) -> (u32, u32) {
+        let mut voltages = self.safe_points.values().copied();
+        let min = voltages.next().unwrap_or(0);
+        let max = voltages.last().unwrap_or(min);
+        (min, max)
+    }
+
+    pub fn smu(&self) -> Option<Arc<Bc250Smu>> {
+        self.smu.clone()
     }
 
     pub fn poll_and_get_load(&mut self) -> Result<(f32, u32)> {
@@ -270,25 +306,53 @@ fn init_device_handle(render_path: PathBuf) -> Result<DeviceHandle> {
     Ok(dev_handle)
 }
 struct SmuFreqStrategy {
-    smu: Bc250Smu,
+    smu: Arc<Bc250Smu>,
+    freq_forced: bool,
+    vid_forced: bool,
 }
 
-impl SmuFreqStrategy {
-    fn new() -> Result<Self> {
-        let smu = Bc250Smu::new("0000:00:00.0", true, true, 500)?;
-        smu.check_test_message()?;
-        info!("SMU communication verified");
-        smu.set_gpu_max_temperature(80)?;
-        smu.unforce_gfx_freq()?;
-        smu.unforce_gfx_vid()?;
-        Ok(Self { smu })
+/// Release a forced (clock, voltage) pair back to SMU automatic control.
+///
+/// Order matters: the clock is unforced first, and voltage stays forced while
+/// the clock is still forced so the forced clock never runs on an automatic VID.
+/// If the clock was never forced, releasing voltage needs no clock unforce at
+/// all (which firmware may reject with a status error). State flags make the
+/// call idempotent and let retries resume the failed step.
+fn unforce_pair(
+    freq_forced: &mut bool,
+    vid_forced: &mut bool,
+    mut unforce_freq: impl FnMut() -> Result<()>,
+    mut unforce_vid: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if *freq_forced {
+        unforce_freq().map_err(|err| {
+            AppError::from(format!(
+                "failed to unforce GPU frequency ({err}); GPU voltage kept forced so the forced clock keeps a matching voltage"
+            ))
+        })?;
+        *freq_forced = false;
     }
+
+    if *vid_forced && !*freq_forced {
+        unforce_vid().map_err(|err| {
+            AppError::from(format!(
+                "failed to unforce GPU voltage ({err}); GPU frequency is unfixed but voltage remains forced"
+            ))
+        })?;
+        *vid_forced = false;
+    }
+
+    Ok(())
 }
 
 impl FreqStrategy for SmuFreqStrategy {
     fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()> {
+        // Track each command as it succeeds so a partial failure still
+        // triggers exactly the unforces needed on shutdown.
         self.smu.force_gfx_vid(vol)?;
+        self.vid_forced = true;
         self.smu.force_gfx_freq(freq)?;
+        self.freq_forced = true;
         debug!("SMU set frequency to {} MHz with voltage {} mV", freq, vol);
         Ok(())
     }
@@ -298,9 +362,20 @@ impl FreqStrategy for SmuFreqStrategy {
     }
 
     fn shutdown(&mut self) -> Result<()> {
-        let _ = self.smu.unforce_gfx_freq();
-        let _ = self.smu.unforce_gfx_vid();
-        Ok(())
+        unforce_pair(
+            &mut self.freq_forced,
+            &mut self.vid_forced,
+            || self.smu.unforce_gfx_freq().map_err(AppError::from),
+            || self.smu.unforce_gfx_vid().map_err(AppError::from),
+        )
+    }
+}
+
+impl Drop for SmuFreqStrategy {
+    fn drop(&mut self) {
+        if let Err(err) = self.shutdown() {
+            error!("GPU frequency/voltage unforce failed during drop cleanup: {err}");
+        }
     }
 }
 
@@ -325,7 +400,7 @@ const GRBM_STATUS_REG: u32 = 0x2004;
 const GPU_ACTIVE_BIT: u8 = 31;
 impl UsageStrategy for BusyFlagUsageStrategy {
     fn poll_and_get_load(&mut self) -> Result<(f32, u32)> {
-        for _ in 0..65 {
+        for i in 0..64 {
             let res = self
                 .dev_handle
                 .read_mm_registers(GRBM_STATUS_REG)
@@ -344,7 +419,9 @@ impl UsageStrategy for BusyFlagUsageStrategy {
             if gpu_busy {
                 self.samples |= 1;
             }
-            std::thread::sleep(self.sampling_interval);
+            if i < 63 {
+                std::thread::sleep(self.sampling_interval);
+            }
         }
 
         let average_load = (self.samples.count_ones() as f32) / 64.0;
@@ -353,10 +430,259 @@ impl UsageStrategy for BusyFlagUsageStrategy {
     }
 }
 
+/// Hardware-free GPU double for unit-testing the governor state machine.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default, Debug)]
+    pub(crate) struct StubState {
+        pub(crate) freq: u32,
+        pub(crate) temp: u32,
+        pub(crate) load: f32,
+        pub(crate) burst_length: u32,
+        pub(crate) changes: Vec<(u32, u32)>,
+        pub(crate) shutdown_calls: usize,
+    }
+
+    struct StubFreq {
+        state: Arc<Mutex<StubState>>,
+    }
+    impl FreqStrategy for StubFreq {
+        fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
+            s.freq = freq;
+            s.changes.push((freq, vol));
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            self.state.lock().unwrap().shutdown_calls += 1;
+            Ok(())
+        }
+        fn get_freq(&self) -> Result<u32> {
+            Ok(self.state.lock().unwrap().freq)
+        }
+        fn clamp_safe_points(&self, safe_points: BTreeMap<u32, u32>) -> Result<BTreeMap<u32, u32>> {
+            Ok(safe_points)
+        }
+    }
+
+    struct StubUsage {
+        state: Arc<Mutex<StubState>>,
+    }
+    impl UsageStrategy for StubUsage {
+        fn poll_and_get_load(&mut self) -> Result<(f32, u32)> {
+            let s = self.state.lock().unwrap();
+            Ok((s.load, s.burst_length))
+        }
+    }
+
+    struct StubTemp {
+        state: Arc<Mutex<StubState>>,
+    }
+    impl TempStrategy for StubTemp {
+        fn read_temperature(&mut self) -> Result<u32> {
+            Ok(self.state.lock().unwrap().temp)
+        }
+    }
+
+    pub(crate) fn stub_gpu(initial_state: StubState) -> (Gpu, Arc<Mutex<StubState>>) {
+        let state = Arc::new(Mutex::new(initial_state));
+        let mut safe_points = BTreeMap::new();
+        safe_points.insert(300, 700);
+        safe_points.insert(1200, 1085);
+        let gpu = Gpu {
+            temp_strategy: Box::new(StubTemp {
+                state: state.clone(),
+            }),
+            min_freq: 300,
+            max_freq: 1200,
+            freq_strategy: Box::new(StubFreq {
+                state: state.clone(),
+            }),
+            usage_strategy: Box::new(StubUsage {
+                state: state.clone(),
+            }),
+            safe_points,
+            location: BUS_INFO {
+                domain: 0,
+                bus: 1,
+                dev: 0,
+                func: 0,
+            },
+            smu: None,
+        };
+        (gpu, state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::voltage_for_freq;
+    use super::{AppError, Result, unforce_pair, voltage_for_freq};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn unforce_pair_unfroces_clock_then_voltage_and_is_idempotent() {
+        let calls = RefCell::new(Vec::new());
+        let (mut freq_forced, mut vid_forced) = (true, true);
+
+        unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || {
+                calls.borrow_mut().push("freq");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&*calls.borrow(), &["freq", "vid"]);
+        assert!(!freq_forced && !vid_forced);
+
+        // Second shutdown (or drop backstop) must not send more SMU commands.
+        unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected freq");
+                Ok(())
+            },
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(&*calls.borrow(), &["freq", "vid"]);
+    }
+
+    #[test]
+    fn unforce_pair_keeps_voltage_forced_when_clock_unforce_fails() {
+        let calls = RefCell::new(Vec::new());
+        let (mut freq_forced, mut vid_forced) = (true, true);
+
+        let err = unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || {
+                calls.borrow_mut().push("freq");
+                Err(AppError::from("clock rejected"))
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            &*calls.borrow(),
+            &["freq"],
+            "voltage unforce must not run on a forced clock"
+        );
+        assert!(freq_forced && vid_forced);
+        assert!(err.to_string().contains("clock rejected"));
+        assert!(err.to_string().contains("voltage kept forced"));
+
+        // Retry only needs to redo the failed clock unforce, then release voltage.
+        unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || {
+                calls.borrow_mut().push("freq");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(&*calls.borrow(), &["freq", "freq", "vid"]);
+        assert!(!freq_forced && !vid_forced);
+    }
+
+    #[test]
+    fn unforce_pair_reports_voltage_failure_after_clock_released_and_can_retry() {
+        let mut vid_attempts = 0;
+        let (mut freq_forced, mut vid_forced) = (true, true);
+
+        let err = unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || Ok(()),
+            || {
+                vid_attempts += 1;
+                Err(AppError::from("vid busy"))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(vid_attempts, 1);
+        assert!(!freq_forced && vid_forced);
+        assert!(err.to_string().contains("vid busy"));
+        assert!(err.to_string().contains("voltage remains forced"));
+
+        // Frequency unforce is skipped on retry; only voltage is retried.
+        unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || -> Result<()> { Err(AppError::from("must not unforce freq again")) },
+            || {
+                vid_attempts += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(vid_attempts, 2);
+        assert!(!freq_forced && !vid_forced);
+    }
+
+    #[test]
+    fn unforce_pair_releases_voltage_without_unforcing_an_unforced_clock() {
+        let calls = RefCell::new(Vec::new());
+        let (mut freq_forced, mut vid_forced) = (false, true);
+
+        unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected freq");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(&*calls.borrow(), &["vid"]);
+        assert!(!freq_forced && !vid_forced);
+
+        // Nothing forced at all: no SMU command should be sent.
+        unforce_pair(
+            &mut freq_forced,
+            &mut vid_forced,
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected freq");
+                Ok(())
+            },
+            || -> Result<()> {
+                calls.borrow_mut().push("unexpected vid");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(&*calls.borrow(), &["vid"]);
+    }
 
     #[test]
     fn voltage_for_freq_interpolates_between_safe_points() {

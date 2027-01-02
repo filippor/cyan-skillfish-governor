@@ -6,7 +6,7 @@ edition = "2024"
 build = "build.rs"
 
 [dependencies]
-libdrm_amdgpu_sys = "0.8"
+libdrm_amdgpu_sys = "0.9"
 toml = "1"
 nix = { version = "0.31", features = ["fs"] }
 thiserror = "2"
@@ -16,6 +16,11 @@ clap-verbosity-flag = ">=2, <4"
 env_logger = "0.11"
 log = "0.4"
 zbus = { version = "5", features = ["blocking"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [lints.rust]
 unsafe_code = "deny"

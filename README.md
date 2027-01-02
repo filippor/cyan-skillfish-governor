@@ -217,7 +217,7 @@ Top-level keys:
   - `intervals` (microseconds)
     - `sample` (default: `2000`): sampling period. Used by `gpu-usage.method = "busy-flag"`.
     - `adjust` (default: `sample * 10`): control-loop period.
-  - `burst-samples` (optional integer `1..=64`, default: disabled): number of consecutive busy samples needed to enter burst mode.
+  - `burst-samples` (optional integer `0..=64`, default: disabled): number of consecutive busy samples needed to enter burst mode.
     - `0`, negative, out-of-range, or missing value disables burst mode.
   - `down-events` (integer, default: `10`): number of low-load events (below `load-target.lower`) required before stepping down.
   - `ramp-rates` (MHz/ms)

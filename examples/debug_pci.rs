@@ -6,10 +6,8 @@ fn main() {
     // List all PCI devices
     match fs::read_dir("/sys/bus/pci/devices/") {
         Ok(entries) => {
-            for entry in entries {
-                if let Ok(entry) = entry {
-                    println!("Found: {}", entry.file_name().to_string_lossy());
-                }
+            for entry in entries.flatten() {
+                println!("Found: {}", entry.file_name().to_string_lossy());
             }
         }
         Err(e) => println!("Error reading PCI devices: {}", e),

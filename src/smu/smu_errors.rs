@@ -31,7 +31,7 @@ impl From<SmuError> for std::io::Error {
     fn from(err: SmuError) -> Self {
         match err {
             SmuError::Io(e) => e,
-            other => std::io::Error::new(std::io::ErrorKind::Other, other),
+            other => std::io::Error::other(other),
         }
     }
 }
