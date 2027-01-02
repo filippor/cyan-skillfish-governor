@@ -82,12 +82,22 @@ impl FreqStrategy for KernelFreqStrategy {
     fn shutdown(&mut self) -> Result<()> {
         // Reset the OD table so the last committed vc/c values do not stay
         // active after the governor exits ("r" = reset to defaults in
-        // pp_od_clk_voltage).
+        // pp_od_clk_voltage). On BC250 the reset must be followed by "c" to
+        // commit it; "r" alone only stages the reset.
         self.pp_file.write_all("r".as_bytes()).map_err(|error| {
             IoError::new(
                 error.kind(),
                 format!(
                     "failed to reset pp_od_clk_voltage at '{}': {error}",
+                    self.pp_od_clk_voltage_path.display()
+                ),
+            )
+        })?;
+        self.pp_file.write_all("c".as_bytes()).map_err(|error| {
+            IoError::new(
+                error.kind(),
+                format!(
+                    "failed to commit pp_od_clk_voltage reset at '{}': {error}",
                     self.pp_od_clk_voltage_path.display()
                 ),
             )
