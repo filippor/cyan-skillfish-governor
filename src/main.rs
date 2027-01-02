@@ -163,7 +163,13 @@ fn run_control_loop(governor: &Arc<Mutex<Governor>>, shutdown_rx: &Receiver<()>)
         };
         let elapsed = loop_start.elapsed();
         if elapsed < target_cycle_interval {
-            std::thread::sleep(target_cycle_interval - elapsed);
+            // Wait on the shutdown channel rather than sleeping blindly: a
+            // large `timing.intervals.adjust` must not make SIGTERM/SIGINT
+            // ineffective for the duration of the interval.
+            match shutdown_rx.recv_timeout(target_cycle_interval - elapsed) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 }
