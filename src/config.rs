@@ -456,12 +456,12 @@ fn parse_temperature_config(config: &Table) -> TemperatureConfig {
     let temperature = config.get("temperature").and_then(|t| t.as_table());
 
     // 0 disables throttling; an invalid value falls back to a safe enabled
-    // default (85), never to disabled thermal protection.
+    // default (85), never to disabled thermal protection. Hard cap at 95 C.
     let throttling_temp = parse_integer_in_range_optional(
         temperature,
         "throttling",
         "temperature.throttling",
-        0..=110,
+        0..=95,
         Some(85),
         Some(85),
     )
@@ -964,12 +964,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_temperature_zero_disables_throttling_and_110_is_accepted() {
+    fn parse_temperature_zero_disables_throttling_and_95_is_max() {
         let config = parse_config("[temperature]\nthrottling = 0\n");
         assert_eq!(config.temperature.throttling_temp, None);
 
+        let config = parse_config("[temperature]\nthrottling = 95\n");
+        assert_eq!(config.temperature.throttling_temp, Some(95));
+
+        // Values above the 95 C safety cap fall back to the safe default.
         let config = parse_config("[temperature]\nthrottling = 110\n");
-        assert_eq!(config.temperature.throttling_temp, Some(110));
+        assert_eq!(config.temperature.throttling_temp, Some(85));
     }
 
     #[test]
