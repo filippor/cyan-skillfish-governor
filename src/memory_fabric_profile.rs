@@ -348,7 +348,7 @@ fn max_core_bandwidth(previous: &[u64], current: &[u64], elapsed: Duration) -> O
 }
 
 fn candidate_dwell_elapsed(pending_since: Instant, now: Instant) -> bool {
-    now.duration_since(pending_since) >= Duration::from_secs(5)
+    now.duration_since(pending_since) >= Duration::from_secs(2)
 }
 
 fn bandwidth_utilization(bandwidth: f64, bandwidth_scale: f64) -> f64 {
@@ -441,10 +441,10 @@ mod tests {
     }
     }
     #[test]
-    fn profile_candidate_must_remain_stable_for_five_seconds() {
+    fn profile_candidate_must_remain_stable_for_two_seconds() {
         let now = Instant::now();
-        assert!(!candidate_dwell_elapsed(now, now + Duration::from_secs(4)));
-        assert!(candidate_dwell_elapsed(now, now + Duration::from_secs(5)));
+        assert!(!candidate_dwell_elapsed(now, now + Duration::from_secs(1)));
+        assert!(candidate_dwell_elapsed(now, now + Duration::from_secs(2)));
     }
 
     #[test]
