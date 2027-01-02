@@ -296,10 +296,11 @@ impl Governor {
         throttling: u32,
         recovery: u32,
     ) -> Result<()> {
-        // Validate all inputs
-        if throttling != 0 && !(1..=95).contains(&throttling) {
+        // Validate all inputs using the same bounds as config.toml
+        // (`temperature.throttling` accepts 0..=110, where 0 disables).
+        if throttling != 0 && !(1..=110).contains(&throttling) {
             return Err(
-                "temperature throttling must be between 1 and 95 Celsius, or 0 to ignore".into(),
+                "temperature throttling must be between 1 and 110 Celsius, or 0 to ignore".into(),
             );
         }
         // Determine the effective throttling temperature for validation
@@ -309,7 +310,7 @@ impl Governor {
             self.params.temperature.throttling_temp
         };
 
-        if recovery != 0 && recovery > effective_throttling.unwrap_or(0) {
+        if recovery != 0 && recovery >= effective_throttling.unwrap_or(0) {
             return Err(
                 "temperature recovery must be lower than throttling, or 0 to ignore".into(),
             );
