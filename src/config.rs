@@ -160,17 +160,11 @@ impl Config {
 
     pub fn to_governor_params(&self, gpu: &Gpu) -> GovernorParams {
         let allowed_frequency_range = gpu.min_freq..=gpu.max_freq;
-        let initial_frequency_range = {
-            let min = self.frequency_range.min.unwrap_or(gpu.min_freq).clamp(
-                *allowed_frequency_range.start(),
-                *allowed_frequency_range.end(),
-            );
-            let max = self.frequency_range.max.unwrap_or(gpu.max_freq).clamp(
-                *allowed_frequency_range.start(),
-                *allowed_frequency_range.end(),
-            );
-            min..=max
-        };
+        let initial_frequency_range = resolve_initial_frequency_range(
+            self.frequency_range.min,
+            self.frequency_range.max,
+            allowed_frequency_range.clone(),
+        );
         let result = GovernorParams {
             burst_freq_step: freq_step_mhz(
                 self.timing.ramp_rate_burst,
@@ -600,6 +594,28 @@ fn parse_dbus_config(config: &Table) -> DbusConfig {
     DbusConfig { enabled }
 }
 
+/// Resolve the configured `[frequency-range]` bounds against the hardware range.
+/// Inverted bounds are swapped with a warning rather than producing an empty
+/// range that would break the control loop and D-Bus range properties.
+fn resolve_initial_frequency_range(
+    min: Option<u32>,
+    max: Option<u32>,
+    allowed: RangeInclusive<u32>,
+) -> RangeInclusive<u32> {
+    let (low, high) = (*allowed.start(), *allowed.end());
+    let (mut min, mut max) = (
+        min.unwrap_or(low).clamp(low, high),
+        max.unwrap_or(high).clamp(low, high),
+    );
+    if min > max {
+        warn!(
+            "frequency-range min ({min}) > max ({max}); swapping bounds to {max}..={min}"
+        );
+        std::mem::swap(&mut min, &mut max);
+    }
+    min..=max
+}
+
 fn parse_frequency_range_config(config: &Table) -> FrequencyRangeConfig {
     let freq_range = config
         .get("frequency-range")
@@ -734,7 +750,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, GpuSetMethod, GpuUsageMethod, freq_step_mhz};
+    use super::{
+        Config, GpuSetMethod, GpuUsageMethod, freq_step_mhz, resolve_initial_frequency_range,
+    };
     use std::time::Duration;
 
     fn parse_config(text: &str) -> Config {
@@ -994,6 +1012,24 @@ mod tests {
         let config = parse_config(config_text);
         assert_eq!(config.frequency_range.min, None);
         assert_eq!(config.frequency_range.max, None);
+    }
+
+    #[test]
+    fn resolve_initial_frequency_range_swaps_inverted_bounds_and_clamps() {
+        let allowed = 500..=2230;
+        assert_eq!(
+            resolve_initial_frequency_range(Some(1800), Some(900), allowed.clone()),
+            900..=1800
+        );
+        assert_eq!(
+            resolve_initial_frequency_range(Some(100), Some(9000), allowed.clone()),
+            500..=2230
+        );
+        assert_eq!(
+            resolve_initial_frequency_range(Some(1200), None, allowed.clone()),
+            1200..=2230
+        );
+        assert_eq!(resolve_initial_frequency_range(None, None, allowed), 500..=2230);
     }
 
     #[test]
