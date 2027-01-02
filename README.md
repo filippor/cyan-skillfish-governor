@@ -232,7 +232,7 @@ Top-level keys:
   - `lower` (default: `upper - 0.15`): load below which target frequency decreases.
 
 - `temperature` (degrees C)
-  - `throttling` (optional integer `0..=95`, default when missing: `85`): above this temperature, max allowed frequency is reduced. Values above `95` are rejected and fall back to `85`.
+  - `throttling` (optional integer `0..=110`, default when missing: `85`): above this temperature, max allowed frequency is reduced.
   - `throttling_recovery` (optional): below this temperature, max frequency is restored.
     - Must be at least `1` and strictly less than `throttling`.
     - Missing value keeps recovery disabled.
